@@ -34,6 +34,14 @@ SI_BRICK_TILESET_ENTRY = 8   # j.a[69] -> /si[8]  (base brick tileset)
 SI_FALLING_BLOCK_ENTRY = 12  # j.a[73] -> /si[12] (t == 12 falling/crushing blocks)
 SI_SWITCH_ENTRY = 29         # j.a[90] -> /si[29] (b[0] == 19 switch bricks)
 
+# Known (sprite_entry -> alpha_entry) pairs from j.java j.b(...) calls
+KNOWN_ALPHA_PAIRS: dict[str, dict[int, int]] = {
+    "d1": {9: 10, 11: 12},
+    "si": {4: 5, 18: 19, 30: 31, 37: 38, 43: 44, 45: 46, 50: 51},
+    "sm": {11: 12},
+    "sb": {2: 3},
+}
+
 
 @dataclass(frozen=True)
 class BrickSpriteRender:
@@ -89,10 +97,43 @@ def is_valid_bsprite(raw: bytes) -> bool:
         return False
 
 
+def detect_alpha_map_index(
+    archive_name: str,
+    entries: list[bytes],
+    sprite_idx: int,
+    sprite: BSprite,
+) -> int | None:
+    """Detect whether a BSprite entry has a paired 4-bit alpha map in the same archive."""
+    expected_len = sprite.expected_alpha_size()
+    if expected_len <= 0:
+        return None
+
+    logical = archive_name.lstrip("/").lower()
+    known_idx = KNOWN_ALPHA_PAIRS.get(logical, {}).get(sprite_idx)
+    if (
+        known_idx is not None
+        and 0 <= known_idx < len(entries)
+        and len(entries[known_idx]) >= expected_len
+        and not is_valid_bsprite(entries[known_idx])
+    ):
+        return known_idx
+
+    # Dynamic fallback for other JAR builds: exact byte-length match on the immediately following entry
+    next_idx = sprite_idx + 1
+    if (
+        0 <= next_idx < len(entries)
+        and len(entries[next_idx]) == expected_len
+        and not is_valid_bsprite(entries[next_idx])
+    ):
+        return next_idx
+
+    return None
+
+
 class BSprite:
     """Decoder, renderer, editor, and re-encoder for Gameloft BSprite binary resources (d.java)."""
 
-    def __init__(self, raw: bytes, strict: bool = False) -> None:
+    def __init__(self, raw: bytes, strict: bool = False, alpha_map: bytes | None = None) -> None:
         self.version: int = 0
         self.num_modules: int = 0
         self.mod_x: list[int] = []
@@ -122,13 +163,12 @@ class BSprite:
         self.pal_format: int = 0
         self.num_palettes: int = 0
         self.colors_per_palette: int = 0
-        self.palettes: list[list[int]] = []  # ARGB32 ints for both indexed & PNG atlas modes
+        self.palettes: list[list[int]] = []
         self.data_format: int = 0
         self.rle_mask: int = 0
         self.rle_shift: int = 0
         self.module_chunks: list[bytes] = []
 
-        # PNG-atlas (0x20000000) preserved chunks
         self.png_header_41: bytes = b""
         self.png_trns_8: bytes = b""
         self.png_idat_iend: bytes = b""
@@ -136,10 +176,16 @@ class BSprite:
         self.png_atlases: list[QImage] = []
         self.trailing_bytes: bytes = b""
 
+        # Paired external 4-bit alpha map state (j.java: j.b() + j.a())
+        self.alpha_map: bytearray | None = None
+        self.alpha_view_mode: str = "rgba"  # "rgba", "rgb_only", or "alpha_only"
+
         self._module_cache: dict[tuple[int, int], QImage] = {}
         self._frame_cache: dict[tuple[int, int, int, bool], QImage] = {}
 
         self._parse(raw, strict=strict)
+        if alpha_map is not None:
+            self.set_alpha_map(alpha_map)
 
     def _parse(self, buf: bytes, strict: bool = False) -> None:
         pos = 0
@@ -315,10 +361,99 @@ class BSprite:
 
         self.trailing_bytes = buf[pos:]
 
+    def expected_alpha_size(self) -> int:
+        """Total bytes required for a paired alpha map across all non-empty modules."""
+        return sum(w * h for w, h in zip(self.mod_w, self.mod_h) if w > 0 and h > 0)
+
+    def set_alpha_map(self, raw: bytes | None) -> None:
+        self.alpha_map = bytearray(raw) if raw is not None else None
+        self.clear_caches()
+
+    def get_alpha_map_bytes(self) -> bytes | None:
+        return bytes(self.alpha_map) if self.alpha_map is not None else None
+
+    def set_alpha_view_mode(self, mode: str) -> None:
+        if mode not in ("rgba", "rgb_only", "alpha_only"):
+            raise ValueError(f"Unsupported alpha view mode: '{mode}'")
+        if self.alpha_view_mode != mode:
+            self.alpha_view_mode = mode
+            self.clear_caches()
+
+    def get_module_alpha_slice(self, mod_idx: int) -> tuple[int, int]:
+        """Return (start, end) byte indices inside alpha_map for module mod_idx."""
+        offset = 0
+        for i in range(mod_idx):
+            w, h = self.mod_w[i], self.mod_h[i]
+            if w > 0 and h > 0:
+                offset += w * h
+        w, h = self.mod_w[mod_idx], self.mod_h[mod_idx]
+        size = (w * h) if (w > 0 and h > 0) else 0
+        return offset, offset + size
+
+    def get_module_alpha_image(self, mod_idx: int) -> QImage:
+        """Render the 4-bit paired alpha mask of a module as an opaque grayscale QImage."""
+        if self.alpha_map is None or not (0 <= mod_idx < self.num_modules):
+            return QImage()
+        w, h = self.mod_w[mod_idx], self.mod_h[mod_idx]
+        if w <= 0 or h <= 0:
+            return QImage()
+        start, end = self.get_module_alpha_slice(mod_idx)
+        if end > len(self.alpha_map):
+            return QImage()
+
+        buf = bytearray(w * h * 4)
+        for p_i in range(w * h):
+            a8 = ((self.alpha_map[start + p_i] >> 4) & 0x0F) * 17
+            argb = 0xFF000000 | (a8 << 16) | (a8 << 8) | a8
+            struct.pack_into("<I", buf, p_i * 4, argb)
+        return QImage(bytes(buf), w, h, w * 4, QImage.Format_ARGB32).copy()
+
+    def replace_module_alpha(self, mod_idx: int, image: QImage) -> None:
+        """Overwrite a module's paired alpha map slice from a grayscale or transparent PNG."""
+        if self.alpha_map is None:
+            raise ValueError("This sprite does not have a paired alpha map.")
+        if not (0 <= mod_idx < self.num_modules):
+            raise IndexError(f"Module index out of range: {mod_idx}")
+        if image.isNull():
+            raise ValueError("Replacement alpha image is empty or invalid.")
+
+        w, h = self.mod_w[mod_idx], self.mod_h[mod_idx]
+        if image.width() != w or image.height() != h:
+            raise ValueError(
+                f"Alpha image dimensions ({image.width()}x{image.height()}) "
+                f"must match module #{mod_idx} size ({w}x{h})."
+            )
+
+        img = image.convertToFormat(QImage.Format_ARGB32)
+        has_transparency = False
+        for y in range(h):
+            for x in range(w):
+                if img.pixelColor(x, y).alpha() < 255:
+                    has_transparency = True
+                    break
+            if has_transparency:
+                break
+
+        new_alpha = bytearray(w * h)
+        for y in range(h):
+            row_off = y * w
+            for x in range(w):
+                qc = img.pixelColor(x, y)
+                val = qc.alpha() if has_transparency else ((qc.red() * 299 + qc.green() * 587 + qc.blue() * 114) // 1000)
+                a4 = (val >> 4) & 0x0F
+                new_alpha[row_off + x] = a4 * 17
+
+        start, end = self.get_module_alpha_slice(mod_idx)
+        if end > len(self.alpha_map):
+            self.alpha_map.extend(b"\xff" * (end - len(self.alpha_map)))
+        self.alpha_map[start:end] = new_alpha
+        self.clear_caches()
+
     def format_summary(self) -> str:
         """Human-readable format string for the Sprite Editor UI."""
+        alpha_tag = " + 4-bit AlphaMap" if self.alpha_map is not None else ""
         if (self.flags & 0x20000000) != 0:
-            return f"PNG Atlas ({self.num_palettes} pal x {self.colors_per_palette} col)"
+            return f"PNG Atlas ({self.num_palettes} pal x {self.colors_per_palette} col){alpha_tag}"
         pal_name = {17476: "ARGB4444", 25861: "RGB565"}.get(self.pal_format, f"Pal:{self.pal_format}")
         fmt_name = {
             25840: "BitRLE",
@@ -329,14 +464,13 @@ class BSprite:
             512: "1-bit",
             22018: "Raw8",
         }.get(self.data_format, str(self.data_format))
-        return f"{pal_name} / {fmt_name} ({self.num_palettes} pal x {self.colors_per_palette} col)"
+        return f"{pal_name} / {fmt_name} ({self.num_palettes} pal x {self.colors_per_palette} col){alpha_tag}"
 
     def clear_caches(self) -> None:
         self._module_cache.clear()
         self._frame_cache.clear()
 
     def _build_png_atlas_bytes(self, pal_idx: int) -> tuple[bytes, bytes, bytes, bytes]:
-        """Build (plte_rgb, plte_crc, padded_trns, trns_crc) for a PNG-atlas palette."""
         pal = self.palettes[pal_idx]
         plte_rgb = bytearray(self.colors_per_palette * 3)
         padded_trns = bytearray(self.colors_per_palette)
@@ -354,26 +488,24 @@ class BSprite:
         return plte_rgb_b, plte_crc, padded_trns_b, trns_crc
 
     def set_palette_color(self, palette_idx: int, color_idx: int, argb: int) -> None:
-        """Edit a single palette color in memory (supports both indexed and PNG atlas sprites)."""
         if not (0 <= palette_idx < self.num_palettes):
             raise IndexError(f"Palette index out of range: {palette_idx}")
         if not (0 <= color_idx < self.colors_per_palette):
             raise IndexError(f"Color index out of range: {color_idx}")
 
-        # Snap to exact representable value for the sprite's binary palette format
         a = (argb >> 24) & 0xFF
         r = (argb >> 16) & 0xFF
         g = (argb >> 8) & 0xFF
         b = argb & 0xFF
 
         if (self.flags & 0x1000000) != 0:
-            if self.pal_format == 17476:  # ARGB4444
+            if self.pal_format == 17476:
                 a = (a >> 4) * 17
                 r = (r >> 4) * 17
                 g = (g >> 4) * 17
                 b = (b >> 4) * 17
                 argb = (a << 24) | (r << 16) | (g << 8) | b
-            elif self.pal_format == 25861:  # RGB565
+            elif self.pal_format == 25861:
                 if a < 128:
                     argb = 0x00000000
                 else:
@@ -393,7 +525,7 @@ class BSprite:
             self.png_atlases[palette_idx] = QImage.fromData(png_bytes, "PNG").convertToFormat(QImage.Format_ARGB32)
 
     def replace_module_image(self, mod_idx: int, image: QImage, palette_idx: int = 0) -> None:
-        """Replace a module's pixels in an indexed (0x1000000) BSprite by quantizing to the active palette."""
+        """Replace a module's pixels (and paired alpha map slice if present) from an RGBA PNG."""
         if (self.flags & 0x1000000) == 0:
             raise ValueError("Direct module replacement is only supported for indexed (0x1000000) BSprite files.")
         if not (0 <= mod_idx < self.num_modules):
@@ -408,8 +540,8 @@ class BSprite:
 
         pal_idx = max(0, min(palette_idx, max(0, self.num_palettes - 1)))
         pal = self.palettes[pal_idx]
+        use_external_alpha = self.alpha_map is not None
 
-        # Decode all other modules to raw 8-bit indices so the whole sprite uses universal Raw8 (22018)
         if self.data_format != 22018:
             raw_chunks: list[bytes] = []
             for idx in range(self.num_modules):
@@ -421,7 +553,6 @@ class BSprite:
             self.module_chunks = raw_chunks
             self.data_format = 22018
 
-        # Prepare palette lookup (separate transparent index if present)
         transparent_idx: int | None = None
         pal_rgba: list[tuple[int, int, int, int]] = []
         for idx, argb in enumerate(pal):
@@ -435,31 +566,49 @@ class BSprite:
 
         color_cache: dict[tuple[int, int, int, int], int] = {}
         new_indices = bytearray(new_w * new_h)
+        new_alpha = bytearray(new_w * new_h) if use_external_alpha else None
 
         for y in range(new_h):
             row_off = y * new_w
             for x in range(new_w):
                 qc = img.pixelColor(x, y)
-                key = (qc.alpha(), qc.red(), qc.green(), qc.blue())
+                a, r, g, b = qc.alpha(), qc.red(), qc.green(), qc.blue()
+
+                if new_alpha is not None:
+                    new_alpha[row_off + x] = ((a >> 4) & 0x0F) * 17
+                    # With an external alpha map, match RGB directly so semi-transparent pixels keep their tint
+                    key = (255, r, g, b)
+                else:
+                    key = (a, r, g, b)
+
                 best = color_cache.get(key)
                 if best is None:
-                    a, r, g, b = key
-                    if a < 128 and transparent_idx is not None:
+                    ka, kr, kg, kb = key
+                    if not use_external_alpha and ka < 128 and transparent_idx is not None:
                         best = transparent_idx
                     else:
                         best = 0
                         best_dist = 10**12
                         for p_i, (pa, pr, pg, pb) in enumerate(pal_rgba):
-                            da = a - pa
-                            dr = r - pr
-                            dg = g - pg
-                            db = b - pb
-                            dist = da * da * 2 + dr * dr + dg * dg + db * db
+                            dr = kr - pr
+                            dg = kg - pg
+                            db = kb - pb
+                            if use_external_alpha:
+                                dist = dr * dr + dg * dg + db * db
+                            else:
+                                da = ka - pa
+                                dist = da * da * 2 + dr * dr + dg * dg + db * db
                             if dist < best_dist:
                                 best_dist = dist
                                 best = p_i
                     color_cache[key] = best
                 new_indices[row_off + x] = best
+
+        if self.alpha_map is not None and new_alpha is not None:
+            start, end = self.get_module_alpha_slice(mod_idx)
+            if end > len(self.alpha_map):
+                self.alpha_map.extend(b"\xff" * (end - len(self.alpha_map)))
+            self.alpha_map[start:end] = new_alpha
 
         self.mod_w[mod_idx] = new_w
         self.mod_h[mod_idx] = new_h
@@ -467,7 +616,6 @@ class BSprite:
         self.clear_caches()
 
     def to_bytes(self) -> bytes:
-        """Serialize the BSprite (including any edited palettes or modules) back to binary."""
         out = bytearray()
         out.append(self.version & 0xFF)
         out.extend(struct.pack("<H", self.num_modules))
@@ -523,9 +671,9 @@ class BSprite:
                     r = (argb >> 16) & 0xFF
                     g = (argb >> 8) & 0xFF
                     b = argb & 0xFF
-                    if self.pal_format == 17476:  # ARGB4444
+                    if self.pal_format == 17476:
                         c16 = ((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
-                    elif self.pal_format == 25861:  # RGB565
+                    elif self.pal_format == 25861:
                         if a < 128:
                             c16 = 63519
                         else:
@@ -551,7 +699,6 @@ class BSprite:
 
             for pal_idx in range(self.num_palettes):
                 plte_rgb, plte_crc, padded_trns, trns_crc = self._build_png_atlas_bytes(pal_idx)
-                # Trim trailing 0xFF entries down to at least original trns_len (max 255 for uint8)
                 trns_len = self.colors_per_palette
                 while trns_len > 0 and padded_trns[trns_len - 1] == 0xFF:
                     trns_len -= 1
@@ -653,6 +800,11 @@ class BSprite:
             self._module_cache[key] = img
             return img
 
+        if self.alpha_map is not None and self.alpha_view_mode == "alpha_only":
+            img = self.get_module_alpha_image(mod_idx)
+            self._module_cache[key] = img
+            return img
+
         if (self.flags & 0x20000000) != 0 and self.png_atlases:
             atlas = self.png_atlases[pal_idx]
             mx = self.mod_x[mod_idx] if mod_idx < len(self.mod_x) else 0
@@ -669,9 +821,22 @@ class BSprite:
         pal = self.palettes[pal_idx]
         indices = self._decode_indices(self.module_chunks[mod_idx], w * h)
         argb_buf = bytearray(w * h * 4)
-        for p_i, c_idx in enumerate(indices):
-            argb = pal[c_idx] if c_idx < len(pal) else 0
-            struct.pack_into("<I", argb_buf, p_i * 4, argb)
+
+        alpha_start = -1
+        if self.alpha_map is not None and self.alpha_view_mode == "rgba":
+            s_off, e_off = self.get_module_alpha_slice(mod_idx)
+            if e_off <= len(self.alpha_map):
+                alpha_start = s_off
+
+        if alpha_start >= 0:
+            for p_i, c_idx in enumerate(indices):
+                rgb = (pal[c_idx] if c_idx < len(pal) else 0) & 0x00FFFFFF
+                a8 = ((self.alpha_map[alpha_start + p_i] >> 4) & 0x0F) * 17
+                struct.pack_into("<I", argb_buf, p_i * 4, (a8 << 24) | rgb)
+        else:
+            for p_i, c_idx in enumerate(indices):
+                argb = pal[c_idx] if c_idx < len(pal) else 0
+                struct.pack_into("<I", argb_buf, p_i * 4, argb)
 
         img = QImage(bytes(argb_buf), w, h, w * 4, QImage.Format_ARGB32).copy()
         self._module_cache[key] = img
@@ -777,7 +942,6 @@ class BSprite:
         return self.collect_frame_render_parts(frame_id, nx, ny, palette_idx, next_flags)
 
     def render_anim_frame(self, anim_idx: int, aframe_idx: int = 0, palette_idx: int = 0) -> QImage:
-        """Render a single animation frame into a cropped ARGB32 QImage."""
         parts = self.collect_anim_render_parts(anim_idx, aframe_idx, 0, 0, palette_idx)
         if not parts:
             return QImage()
@@ -885,6 +1049,9 @@ class BrickTilesetResolver:
             return self._si_sprites[entry_idx]
         if 0 <= entry_idx < len(self._si_entries) and self._si_entries[entry_idx]:
             sp = BSprite(self._si_entries[entry_idx])
+            alpha_idx = detect_alpha_map_index("si", self._si_entries, entry_idx, sp)
+            if alpha_idx is not None:
+                sp.set_alpha_map(self._si_entries[alpha_idx])
             self._si_sprites[entry_idx] = sp
             return sp
         return None
@@ -1255,7 +1422,6 @@ class BrickTilesetResolver:
 
 
 def build_contact_sheet_image(sprite: BSprite, palette_index: int = 0) -> QImage:
-    """Render all frames of a BSprite into a single labeled contact sheet QImage."""
     total_frames = len(sprite.frame_fmod_count)
     cols = 16
     cell_w, cell_h = 44, 48
@@ -1288,21 +1454,28 @@ def export_sprite_frames(
     palette_index: int,
     output_dir: str,
     make_sheet: bool = False,
+    alpha_index: int | None = None,
 ) -> None:
     entries = read_archive_entries(archive_path)
     if entry_index < 0 or entry_index >= len(entries) or not entries[entry_index]:
         raise ValueError(f"Entry {entry_index} is missing or empty in '{archive_path}'.")
 
     sprite = BSprite(entries[entry_index])
+    if alpha_index is None:
+        alpha_index = detect_alpha_map_index(os.path.basename(archive_path), entries, entry_index, sprite)
+    if alpha_index is not None and 0 <= alpha_index < len(entries):
+        sprite.set_alpha_map(entries[alpha_index])
+
     os.makedirs(output_dir, exist_ok=True)
     total_frames = len(sprite.frame_fmod_count)
+    alpha_note = f", alpha_entry={alpha_index}" if alpha_index is not None else ""
 
     if make_sheet:
         sheet = build_contact_sheet_image(sprite, palette_index)
         sheet_path = os.path.join(output_dir, f"sheet_entry{entry_index:02d}_pal{palette_index}.png")
         sheet.save(sheet_path, "PNG")
         print(
-            f"Done: exported contact sheet ({total_frames} frames, palettes={sprite.num_palettes}) "
+            f"Done: exported contact sheet ({total_frames} frames, palettes={sprite.num_palettes}{alpha_note}) "
             f"to '{sheet_path}'."
         )
         return
@@ -1317,7 +1490,7 @@ def export_sprite_frames(
         exported += 1
 
     print(
-        f"Done: exported {exported}/{total_frames} frames (palettes={sprite.num_palettes}) "
+        f"Done: exported {exported}/{total_frames} frames (palettes={sprite.num_palettes}{alpha_note}) "
         f"from '{archive_path}[{entry_index}]' to '{output_dir}'."
     )
 
@@ -1330,6 +1503,7 @@ def main() -> None:
     parser.add_argument("--export", required=True, metavar="ARCHIVE", help="Container archive (e.g. si, sm, sb, d1).")
     parser.add_argument("--index", type=int, default=0, help="Entry index inside archive (default: 0).")
     parser.add_argument("--palette", type=int, default=0, help="Palette index to render with (default: 0).")
+    parser.add_argument("--alpha-index", type=int, default=None, help="Override paired alpha map entry index.")
     parser.add_argument("--sheet", action="store_true", help="Export a single labeled PNG contact sheet.")
     parser.add_argument("-o", "--output", required=True, metavar="DIR", help="Output folder for rendered PNGs.")
     args = parser.parse_args()
@@ -1337,7 +1511,14 @@ def main() -> None:
     try:
         if QGuiApplication.instance() is None:
             _app = QGuiApplication(sys.argv)
-        export_sprite_frames(args.export, args.index, args.palette, args.output, make_sheet=args.sheet)
+        export_sprite_frames(
+            args.export,
+            args.index,
+            args.palette,
+            args.output,
+            make_sheet=args.sheet,
+            alpha_index=args.alpha_index,
+        )
     except Exception as exc:
         print(f"Error: {exc}")
         traceback.print_exc()

@@ -10,6 +10,7 @@ from src.level_codec import LevelArchiveModel, decode_levels_bytes, encode_level
 from src.sprite_loader import BrickTilesetResolver
 from src.string_codec import decode_string_archive_bytes, encode_string_archive_bytes
 from src.ui.ui_archive import ArchiveManagerTab
+from src.ui.ui_font import FontGlyphMapDialog
 from src.ui.ui_images import RootImagesTab
 from src.ui.ui_level import LevelEditorTab
 from src.ui.ui_rules import RulesEditorTab
@@ -34,6 +35,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.jar_session: JarSession | None = None
         self.level_model: LevelArchiveModel | None = None
         self.tileset_resolver: BrickTilesetResolver | None = None
+        self.font_dialog: FontGlyphMapDialog | None = None
         self.dirty: bool = False
 
         self._build_menu()
@@ -41,6 +43,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_menu(self) -> None:
         menu_bar = self.menuBar()
+
         file_menu = menu_bar.addMenu("&File")
 
         open_act = QAction("&Open JAR...", self)
@@ -58,6 +61,13 @@ class MainWindow(QtWidgets.QMainWindow):
         exit_act = QAction("E&xit", self)
         exit_act.triggered.connect(self.close)
         file_menu.addAction(exit_act)
+
+        tools_menu = menu_bar.addMenu("&Tools")
+
+        font_map_act = QAction("&Font Glyph Map (/d1[15])...", self)
+        font_map_act.setShortcut("Ctrl+G")
+        font_map_act.triggered.connect(self.action_open_font_map)
+        tools_menu.addAction(font_map_act)
 
     def _build_ui(self) -> None:
         self.tabs = QtWidgets.QTabWidget()
@@ -101,6 +111,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.statusBar().showMessage("Ready. Use File -> Open JAR... to load a game JAR.")
 
+    def action_open_font_map(self) -> None:
+        if self.font_dialog is None:
+            self.font_dialog = FontGlyphMapDialog(self)
+            self.font_dialog.glyph_map_modified.connect(self._on_glyph_map_modified)
+            self.font_dialog.status_message.connect(self.statusBar().showMessage)
+        self.font_dialog.load_archives(self.archive_tab.archive_buffers)
+        self.font_dialog.show()
+        self.font_dialog.raise_()
+        self.font_dialog.activateWindow()
+
     def _mark_dirty(self) -> None:
         self.dirty = True
 
@@ -121,6 +141,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dirty = True
         if jar_name.lstrip("/").lower().startswith("bg0"):
             self.level_tab.refresh_backgrounds()
+
+    def _on_glyph_map_modified(self, archive_name: str, _: int, __: bytes) -> None:
+        self.dirty = True
+        if self.archive_tab.archive_combo.currentText() == archive_name:
+            self.archive_tab._populate_table(archive_name)
 
     def _rebuild_tileset_resolver(self) -> None:
         self.tileset_resolver = None
@@ -148,12 +173,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dirty = True
         if self.archive_tab.archive_combo.currentText() == archive_name:
             self.archive_tab._populate_table(archive_name)
-        if archive_name.lstrip("/") == "si" and self.level_model is not None:
+        logical = archive_name.lstrip("/").lower()
+        if logical == "si" and self.level_model is not None:
             self._rebuild_tileset_resolver()
             self._reload_level_tabs()
+        elif logical == "d1" and self.font_dialog is not None and self.font_dialog.isVisible():
+            self.font_dialog.load_archives(self.archive_tab.archive_buffers)
 
     def _on_archive_entry_replaced(self, archive_name: str, _: int) -> None:
-        logical = archive_name.lstrip("/")
+        logical = archive_name.lstrip("/").lower()
         payloads = self.archive_tab.archive_buffers.get(archive_name)
         if payloads is None:
             return
@@ -168,6 +196,8 @@ class MainWindow(QtWidgets.QMainWindow):
             if logical == "si" and self.level_model is not None:
                 self._rebuild_tileset_resolver()
                 self._reload_level_tabs()
+            elif logical == "d1" and self.font_dialog is not None and self.font_dialog.isVisible():
+                self.font_dialog.load_archives(self.archive_tab.archive_buffers)
         elif logical == "s":
             strings, has_idx = decode_string_archive_bytes(write_archive_bytes(payloads))
             self.string_tab.load_strings(strings, has_idx)
@@ -191,6 +221,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.archive_tab.load_archives(buffers)
             self.sprite_tab.load_archives(buffers)
             self.images_tab.load_jar(session)
+            if self.font_dialog is not None and self.font_dialog.isVisible():
+                self.font_dialog.load_archives(buffers)
 
             if session.resolve_name("l") is not None:
                 self.level_model = decode_levels_bytes(session.read_file("l"))

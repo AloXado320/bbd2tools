@@ -842,6 +842,23 @@ class BSprite:
         self._module_cache[key] = img
         return img
 
+    def render_fmod_by_index(self, fmod_idx: int, palette_idx: int = 0) -> QImage:
+        """Render a single frame-module entry by index (used by BSprite fonts whose glyphs live in Frame 0)."""
+        if fmod_idx < 0 or fmod_idx >= len(self.fmod_id):
+            return QImage()
+
+        pal_idx = max(0, min(palette_idx, max(0, self.num_palettes - 1)))
+        fm_flags = self.fmod_flags[fmod_idx]
+        target = self.fmod_id[fmod_idx] | ((fm_flags & 0xC0) << 2)
+
+        if (fm_flags & 0x10) != 0:
+            return self.render_frame(target, pal_idx, flags=fm_flags & 0x0F, preserve_origin=False)
+
+        img = self.get_module_image(target, pal_idx)
+        if not img.isNull() and (fm_flags & 0x07) != 0:
+            img = img.transformed(_qt_transform_for_flags(fm_flags))
+        return img
+
     def _collect_draw_ops(
         self,
         frame_idx: int,

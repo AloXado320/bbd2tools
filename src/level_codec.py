@@ -1,0 +1,588 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import struct
+import sys
+import traceback
+from dataclasses import dataclass, field
+from typing import Any
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from parser import read_archive_bytes, write_archive_bytes
+
+
+LEVELS_MANIFEST = "levels_manifest.json"
+CAMPAIGN_START_INDEX = 2
+CAMPAIGN_LEVEL_COUNT = 64  # 8 worlds x 8 stages
+TILESET_MAP_INDEX = 67
+
+POWERUP_NAMES: dict[int, str] = {
+    1: "Extra Life (+1UP)",
+    2: "Ball Speed Up",
+    3: "Ball Slow Down",
+    4: "Expand Paddle",
+    5: "Shrink Paddle",
+    6: "Multi-Ball",
+    7: "Twin Helper Paddle",
+    8: "Bonus Points",
+    9: "Magnet / Catch",
+    10: "Safety Floor Shield",
+    11: "Laser Cannons",
+    12: "Power Shield",
+    13: "Guided Missile",
+    14: "Fireball (Thru-Brick)",
+    15: "Mega Ball",
+    16: "Ball Mod 128",
+    17: "Split Balls",
+    18: "Ball Mod 256",
+    19: "Boss Minigame Trigger",
+    20: "Auto Turret",
+    21: "Ball Mod 32",
+    22: "Ball Mod 1",
+    23: "Ball Mod 2",
+    24: "Ball Mod 4",
+    25: "Ball Mod 16",
+    26: "Phase Ball",
+    27: "Reverse Controls",
+    28: "Ball Mod 64",
+    29: "Freeze Paddle",
+    30: "Electric Stun",
+    31: "Slow Paddle",
+    32: "Extra Time (+10s)",
+    51: "Secret Star",
+}
+
+
+@dataclass
+class LevelArchiveModel:
+    """In-memory representation of a complete /l archive."""
+    brick_attributes: list[dict[str, int]]
+    brick_properties: list[dict[str, Any]]
+    levels: list[dict[str, Any]]
+    tileset_map: dict[str, Any] | None
+    raw_entries: list[bytes] = field(default_factory=list)
+
+
+def decode_tile_byte(raw_byte: int) -> int:
+    """Replicate j.a(byte) in code.java: 0xFF -> 0 (empty), 0x00..0xFE -> 1..255."""
+    return 0 if raw_byte == 0xFF else ((raw_byte + 1) & 0xFF)
+
+
+def encode_tile_value(tile_id: int) -> int:
+    """Inverse of j.a(byte): 0 -> 0xFF (empty), 1..255 -> 0x00..0xFE."""
+    if tile_id == 0:
+        return 0xFF
+    if 1 <= tile_id <= 255:
+        return (tile_id - 1) & 0xFF
+    raise ValueError(f"Tile ID out of range (0..255): {tile_id}")
+
+
+def decode_grid(raw: bytes, width: int, height: int) -> list[list[int]]:
+    if len(raw) != width * height:
+        raise ValueError(f"Grid buffer size mismatch: expected {width * height}, got {len(raw)}.")
+    return [
+        [decode_tile_byte(raw[y * width + x]) for x in range(width)]
+        for y in range(height)
+    ]
+
+
+def encode_grid(grid: list[list[int]], width: int, height: int) -> bytes:
+    if len(grid) != height:
+        raise ValueError(f"Grid height mismatch: expected {height}, got {len(grid)}.")
+    out = bytearray(width * height)
+    for y in range(height):
+        row = grid[y]
+        if len(row) != width:
+            raise ValueError(f"Grid row {y} width mismatch: expected {width}, got {len(row)}.")
+        for x in range(width):
+            out[y * width + x] = encode_tile_value(int(row[x]))
+    return bytes(out)
+
+
+def decode_brick_attributes(raw: bytes) -> list[dict[str, int]]:
+    return [
+        {
+            "tile_id": idx + 1,
+            "raw_byte": val,
+            "material_type": val & 0x0F,
+            "shape_variant": (val >> 4) & 0x0F,
+        }
+        for idx, val in enumerate(raw)
+    ]
+
+
+def encode_brick_attributes(attrs: list[dict[str, int]]) -> bytes:
+    out = bytearray(len(attrs))
+    for idx, item in enumerate(attrs):
+        if "raw_byte" in item:
+            out[idx] = int(item["raw_byte"]) & 0xFF
+        else:
+            out[idx] = ((int(item["shape_variant"]) & 0x0F) << 4) | (int(item["material_type"]) & 0x0F)
+    return bytes(out)
+
+
+def decode_brick_properties(raw: bytes) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    pos = 0
+    n = len(raw)
+    while pos < n:
+        tag = raw[pos]
+        pos += 1
+        prefix: list[int] = []
+        if tag == 9:
+            prefix = list(struct.unpack("<2H", raw[pos : pos + 4]))
+            pos += 4
+        count = raw[pos]
+        pos += 1
+        val_count = max(0, count - 2) if tag == 9 else count
+        byte_len = val_count * 2
+        values = list(struct.unpack(f"<{val_count}h", raw[pos : pos + byte_len])) if val_count > 0 else []
+        pos += byte_len
+        rec: dict[str, Any] = {"tag": tag, "count": count, "values": values}
+        if prefix:
+            rec["prefix"] = prefix
+        records.append(rec)
+    return records
+
+
+def encode_brick_properties(records: list[dict[str, Any]]) -> bytes:
+    out = bytearray()
+    for rec in records:
+        tag = int(rec["tag"]) & 0xFF
+        count = int(rec["count"]) & 0xFF
+        values = [int(v) for v in rec.get("values", [])]
+        out.append(tag)
+        if tag == 9:
+            prefix = [int(p) for p in rec.get("prefix", [0, 0])]
+            out.extend(struct.pack("<2H", *prefix[:2]))
+        out.append(count)
+        if values:
+            out.extend(struct.pack(f"<{len(values)}h", *values))
+    return bytes(out)
+
+
+def decode_event_stream(raw: bytes) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    pos = 0
+    n = len(raw)
+
+    while pos < n:
+        opcode = raw[pos]
+        if opcode in (20, 21) and pos + 9 <= n:
+            unk1 = raw[pos + 1]
+            raw_x, raw_y = struct.unpack("<2h", raw[pos + 2 : pos + 6])
+            unk2 = raw[pos + 6]
+            raw_id = struct.unpack("<H", raw[pos + 7 : pos + 9])[0]
+            item_id = raw_id + 1 + (50 if opcode == 21 else 0)
+            events.append({
+                "type": "star" if opcode == 21 else "powerup",
+                "opcode": opcode,
+                "x": raw_x // 10,
+                "y": raw_y // 10,
+                "raw_x": raw_x,
+                "raw_y": raw_y,
+                "item_id": item_id,
+                "unk1": unk1,
+                "unk2": unk2,
+            })
+            pos += 9
+
+        elif opcode == 30 and pos + 11 <= n:
+            unk1 = raw[pos + 1]
+            raw_x, raw_y = struct.unpack("<2h", raw[pos + 2 : pos + 6])
+            unk_mid = list(raw[pos + 6 : pos + 9])
+            param = struct.unpack("<H", raw[pos + 9 : pos + 11])[0]
+            events.append({
+                "type": "boss_spawn",
+                "opcode": 30,
+                "x": raw_x,
+                "y": raw_y,
+                "param": param,
+                "unk1": unk1,
+                "unk_mid": unk_mid,
+            })
+            pos += 11
+
+        elif opcode == 22 and pos + 25 <= n:
+            unk1 = raw[pos + 1]
+            x, y = struct.unpack("<2H", raw[pos + 2 : pos + 6])
+            unk2 = raw[pos + 6]
+            params = list(struct.unpack("<9H", raw[pos + 7 : pos + 25]))
+            events.append({
+                "type": "moving_group",
+                "opcode": 22,
+                "x": x,
+                "y": y,
+                "unk1": unk1,
+                "unk2": unk2,
+                "params": params,
+            })
+            pos += 25
+
+        elif opcode == 31 and pos + 25 <= n:
+            unk1 = raw[pos + 1]
+            raw_x, raw_y = struct.unpack("<2h", raw[pos + 2 : pos + 6])
+            unk2 = raw[pos + 6]
+            params = list(struct.unpack("<9H", raw[pos + 7 : pos + 25]))
+            events.append({
+                "type": "minigame_config",
+                "opcode": 31,
+                "x": raw_x,
+                "y": raw_y,
+                "unk1": unk1,
+                "unk2": unk2,
+                "params": params,
+            })
+            pos += 25
+
+        elif opcode == 8 and pos + 2 <= n:
+            count = raw[pos + 1]
+            byte_len = 2 + count * 2
+            if pos + byte_len > n:
+                events.append({"type": "raw_tail", "hex": raw[pos:].hex()})
+                break
+            waypoints = list(struct.unpack(f"<{count}h", raw[pos + 2 : pos + byte_len])) if count > 0 else []
+            events.append({
+                "type": "waypoint_path",
+                "opcode": 8,
+                "values": waypoints,
+            })
+            pos += byte_len
+
+        elif opcode == 1 and pos + 3 <= n:
+            events.append({
+                "type": "control_marker",
+                "opcode": 1,
+                "args": [raw[pos + 1], raw[pos + 2]],
+            })
+            pos += 3
+
+        else:
+            events.append({"type": "raw_tail", "hex": raw[pos:].hex()})
+            break
+
+    return events
+
+
+def encode_event_stream(events: list[dict[str, Any]]) -> bytes:
+    out = bytearray()
+    for ev in events:
+        ev_type = ev.get("type")
+        if ev_type in ("powerup", "star"):
+            is_star = ev_type == "star"
+            opcode = 21 if is_star else 20
+            unk1 = int(ev.get("unk1", 7)) & 0xFF
+            unk2 = int(ev.get("unk2", 0)) & 0xFF
+            raw_x = int(ev["x"]) * 10 if "x" in ev else int(ev.get("raw_x", 0))
+            raw_y = int(ev["y"]) * 10 if "y" in ev else int(ev.get("raw_y", 0))
+            item_id = int(ev["item_id"])
+            raw_id = item_id - (51 if is_star else 1)
+            if raw_id < 0:
+                raise ValueError(f"Invalid item_id {item_id} for {ev_type}.")
+            out.append(opcode)
+            out.append(unk1)
+            out.extend(struct.pack("<2h", raw_x, raw_y))
+            out.append(unk2)
+            out.extend(struct.pack("<H", raw_id))
+
+        elif ev_type == "boss_spawn":
+            out.append(30)
+            out.append(int(ev.get("unk1", 0)) & 0xFF)
+            out.extend(struct.pack("<2h", int(ev["x"]), int(ev["y"])))
+            unk_mid = [int(b) & 0xFF for b in ev.get("unk_mid", [0, 0, 0])]
+            out.extend(bytes(unk_mid[:3]))
+            out.extend(struct.pack("<H", int(ev["param"])))
+
+        elif ev_type == "moving_group":
+            out.append(22)
+            out.append(int(ev.get("unk1", 0)) & 0xFF)
+            out.extend(struct.pack("<2H", int(ev["x"]), int(ev["y"])))
+            out.append(int(ev.get("unk2", 0)) & 0xFF)
+            params = [int(p) & 0xFFFF for p in ev["params"]]
+            out.extend(struct.pack("<9H", *params[:9]))
+
+        elif ev_type == "minigame_config":
+            out.append(31)
+            out.append(int(ev.get("unk1", 0)) & 0xFF)
+            out.extend(struct.pack("<2h", int(ev["x"]), int(ev["y"])))
+            out.append(int(ev.get("unk2", 0)) & 0xFF)
+            params = [int(p) & 0xFFFF for p in ev["params"]]
+            out.extend(struct.pack("<9H", *params[:9]))
+
+        elif ev_type == "waypoint_path":
+            values = [int(v) for v in ev["values"]]
+            out.append(8)
+            out.append(len(values) & 0xFF)
+            if values:
+                out.extend(struct.pack(f"<{len(values)}h", *values))
+
+        elif ev_type == "control_marker":
+            args = [int(a) & 0xFF for a in ev.get("args", [0, 0])]
+            out.append(1)
+            out.extend(bytes(args[:2]))
+
+        elif ev_type == "raw_tail":
+            out.extend(bytes.fromhex(ev["hex"]))
+
+        else:
+            raise ValueError(f"Unknown event type: '{ev_type}'")
+
+    return bytes(out)
+
+
+def decode_campaign_level(raw: bytes, level_index: int) -> dict[str, Any]:
+    if len(raw) < 4:
+        raise ValueError(f"Level {level_index} buffer too small ({len(raw)} bytes).")
+
+    width, height, num_waves, num_moving = raw[0], raw[1], raw[2], raw[3]
+    grid_bytes = width * height
+    total_grids = 1 + num_waves + num_moving
+    grids_end = 4 + (grid_bytes * total_grids)
+
+    if len(raw) < grids_end:
+        raise ValueError(f"Level {level_index} truncated: expected >= {grids_end} bytes, got {len(raw)}.")
+
+    base_grid = decode_grid(raw[4 : 4 + grid_bytes], width, height)
+
+    waves: list[list[list[int]]] = []
+    for w in range(num_waves):
+        start = 4 + grid_bytes * (1 + w)
+        waves.append(decode_grid(raw[start : start + grid_bytes], width, height))
+
+    moving_layers: list[list[list[int]]] = []
+    for m in range(num_moving):
+        start = 4 + grid_bytes * (1 + num_waves + m)
+        moving_layers.append(decode_grid(raw[start : start + grid_bytes], width, height))
+
+    tail_pad: list[int] = []
+    events: list[dict[str, Any]] = []
+    if len(raw) > grids_end:
+        pad_end = min(len(raw), grids_end + 3)
+        tail_pad = list(raw[grids_end:pad_end])
+        if len(raw) > pad_end:
+            events = decode_event_stream(raw[pad_end:])
+
+    return {
+        "level_index": level_index,
+        "world": (level_index // 8) + 1,
+        "stage": (level_index % 8) + 1,
+        "width": width,
+        "height": height,
+        "base_grid": base_grid,
+        "waves": waves,
+        "moving_layers": moving_layers,
+        "tail_pad": tail_pad,
+        "events": events,
+    }
+
+
+def encode_campaign_level(level_data: dict[str, Any]) -> bytes:
+    width = int(level_data["width"])
+    height = int(level_data["height"])
+    base_grid = level_data["base_grid"]
+    waves = level_data.get("waves", [])
+    moving_layers = level_data.get("moving_layers", [])
+    tail_pad = [int(b) & 0xFF for b in level_data.get("tail_pad", [])]
+    events = level_data.get("events", [])
+
+    out = bytearray([width & 0xFF, height & 0xFF, len(waves) & 0xFF, len(moving_layers) & 0xFF])
+    out.extend(encode_grid(base_grid, width, height))
+
+    for wave_grid in waves:
+        out.extend(encode_grid(wave_grid, width, height))
+
+    for mov_grid in moving_layers:
+        out.extend(encode_grid(mov_grid, width, height))
+
+    event_bytes = encode_event_stream(events)
+    if tail_pad or event_bytes:
+        while len(tail_pad) < 3:
+            tail_pad.append(0)
+        out.extend(bytes(tail_pad[:3]))
+        out.extend(event_bytes)
+
+    return bytes(out)
+
+
+def decode_tileset_entry(raw: bytes) -> dict[str, Any]:
+    width, height = raw[0], raw[1]
+    pad = [raw[2], raw[3]]
+    grid = decode_grid(raw[4 : 4 + width * height], width, height)
+    return {"width": width, "height": height, "header_pad": pad, "grid": grid}
+
+
+def encode_tileset_entry(data: dict[str, Any]) -> bytes:
+    width = int(data["width"])
+    height = int(data["height"])
+    pad = [int(b) & 0xFF for b in data.get("header_pad", [0, 0])]
+    out = bytearray([width & 0xFF, height & 0xFF, pad[0], pad[1]])
+    out.extend(encode_grid(data["grid"], width, height))
+    return bytes(out)
+
+
+def decode_levels_bytes(raw_l_archive: bytes) -> LevelArchiveModel:
+    """Decode an in-memory /l archive into a structured LevelArchiveModel."""
+    entries = read_archive_bytes(raw_l_archive)
+    if len(entries) < CAMPAIGN_START_INDEX + CAMPAIGN_LEVEL_COUNT:
+        raise ValueError(f"Expected at least 66 entries in /l archive, got {len(entries)}.")
+
+    brick_attrs = decode_brick_attributes(entries[0]) if entries[0] else []
+    brick_props = decode_brick_properties(entries[1]) if entries[1] else []
+
+    levels: list[dict[str, Any]] = []
+    for lvl_idx in range(CAMPAIGN_LEVEL_COUNT):
+        raw = entries[CAMPAIGN_START_INDEX + lvl_idx]
+        levels.append(decode_campaign_level(raw, lvl_idx))
+
+    tileset_map = None
+    if len(entries) > TILESET_MAP_INDEX and entries[TILESET_MAP_INDEX]:
+        tileset_map = decode_tileset_entry(entries[TILESET_MAP_INDEX])
+
+    return LevelArchiveModel(
+        brick_attributes=brick_attrs,
+        brick_properties=brick_props,
+        levels=levels,
+        tileset_map=tileset_map,
+        raw_entries=list(entries),
+    )
+
+
+def encode_levels_bytes(model: LevelArchiveModel) -> bytes:
+    """Serialize an updated LevelArchiveModel back into a binary /l archive buffer."""
+    payloads = list(model.raw_entries)
+    payloads[0] = encode_brick_attributes(model.brick_attributes)
+    payloads[1] = encode_brick_properties(model.brick_properties)
+
+    for lvl_idx, lvl_data in enumerate(model.levels):
+        payloads[CAMPAIGN_START_INDEX + lvl_idx] = encode_campaign_level(lvl_data)
+
+    if model.tileset_map is not None and len(payloads) > TILESET_MAP_INDEX:
+        payloads[TILESET_MAP_INDEX] = encode_tileset_entry(model.tileset_map)
+
+    return write_archive_bytes(payloads)
+
+
+def decode_levels_archive(l_archive_path: str, output_dir: str) -> None:
+    with open(l_archive_path, "rb") as f:
+        model = decode_levels_bytes(f.read())
+
+    os.makedirs(output_dir, exist_ok=True)
+    manifest_entries: list[dict[str, Any]] = []
+
+    for idx, raw in enumerate(model.raw_entries):
+        if len(raw) == 0:
+            manifest_entries.append({"index": idx, "kind": "empty", "file": None})
+            continue
+
+        if idx == 0:
+            filename = "brick_attributes.json"
+            with open(os.path.join(output_dir, filename), "w", encoding="utf-8") as f:
+                json.dump(model.brick_attributes, f, indent=2)
+            manifest_entries.append({"index": idx, "kind": "brick_attributes", "file": filename})
+
+        elif idx == 1:
+            filename = "brick_properties.json"
+            with open(os.path.join(output_dir, filename), "w", encoding="utf-8") as f:
+                json.dump(model.brick_properties, f, indent=2)
+            manifest_entries.append({"index": idx, "kind": "brick_properties", "file": filename})
+
+        elif CAMPAIGN_START_INDEX <= idx < CAMPAIGN_START_INDEX + CAMPAIGN_LEVEL_COUNT:
+            lvl_idx = idx - CAMPAIGN_START_INDEX
+            lvl = model.levels[lvl_idx]
+            filename = f"level_{lvl_idx:02d}_w{lvl['world']}_s{lvl['stage']}.json"
+            with open(os.path.join(output_dir, filename), "w", encoding="utf-8") as f:
+                json.dump(lvl, f, indent=2)
+            manifest_entries.append({"index": idx, "kind": "campaign_level", "file": filename})
+
+        elif idx == TILESET_MAP_INDEX and model.tileset_map is not None:
+            filename = "tileset_map.json"
+            with open(os.path.join(output_dir, filename), "w", encoding="utf-8") as f:
+                json.dump(model.tileset_map, f, indent=2)
+            manifest_entries.append({"index": idx, "kind": "tileset_map", "file": filename})
+
+        else:
+            filename = f"extra_{idx:02d}.bin"
+            with open(os.path.join(output_dir, filename), "wb") as f:
+                f.write(raw)
+            manifest_entries.append({"index": idx, "kind": "raw_bin", "file": filename})
+
+    with open(os.path.join(output_dir, LEVELS_MANIFEST), "w", encoding="utf-8") as mf:
+        json.dump(manifest_entries, mf, indent=2)
+
+    print(f"Done: decoded {len(model.raw_entries)} entries from '{l_archive_path}' into '{output_dir}'.")
+
+
+def encode_levels_archive(input_dir: str, output_l_archive: str) -> None:
+    manifest_path = os.path.join(input_dir, LEVELS_MANIFEST)
+    if not os.path.isfile(manifest_path):
+        raise FileNotFoundError(f"Levels manifest not found: '{manifest_path}'")
+
+    with open(manifest_path, "r", encoding="utf-8") as mf:
+        manifest_entries = json.load(mf)
+
+    payloads: list[bytes] = []
+    for item in manifest_entries:
+        kind = item["kind"]
+        rel_file = item.get("file")
+
+        if kind == "empty" or not rel_file:
+            payloads.append(b"")
+            continue
+
+        full_path = os.path.join(input_dir, rel_file)
+        if kind == "raw_bin":
+            with open(full_path, "rb") as f:
+                payloads.append(f.read())
+            continue
+
+        with open(full_path, "r", encoding="utf-8") as jf:
+            data = json.load(jf)
+
+        if kind == "brick_attributes":
+            payloads.append(encode_brick_attributes(data))
+        elif kind == "brick_properties":
+            payloads.append(encode_brick_properties(data))
+        elif kind == "campaign_level":
+            payloads.append(encode_campaign_level(data))
+        elif kind == "tileset_map":
+            payloads.append(encode_tileset_entry(data))
+        else:
+            raise ValueError(f"Unsupported entry kind '{kind}' in manifest.")
+
+    total_size = write_archive_bytes(output_l_archive, payloads)
+    print(f"Done: compiled {len(payloads)} entries into '{output_l_archive}' ({total_size} bytes).")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="level_codec.py",
+        description="Block Breaker Deluxe 2 - /l Level & Brick Data Codec (Binary <-> JSON)",
+    )
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--decode", metavar="L_ARCHIVE", help="Decode a /l archive into editable JSON files.")
+    group.add_argument("--encode", metavar="JSON_DIR", help="Compile a decoded JSON directory back into /l.")
+    parser.add_argument("-o", "--output", required=True, metavar="PATH", help="Output directory or file path.")
+    return parser
+
+
+def main() -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    try:
+        if args.decode:
+            decode_levels_archive(args.decode, args.output)
+        elif args.encode:
+            encode_levels_archive(args.encode, args.output)
+    except Exception as exc:
+        print(f"Error: {exc}")
+        traceback.print_exc()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

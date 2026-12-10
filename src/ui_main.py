@@ -77,7 +77,6 @@ from src.string_codec import decode_string_archive_bytes, encode_string_archive_
 
 
 KNOWN_ARCHIVES = ("snd", "l", "s", "sm", "sb", "si", "d1")
-BRICK_TILESET_SI_ENTRY = 8  # j.java: j.e(69, 8, 0) loads /si entry 8 as the brick tileset
 
 MATERIAL_COLORS: dict[int, QColor] = {
     0: QColor("#4A90E2"),
@@ -122,7 +121,7 @@ def fallback_color_for_tile(tile_id: int, attrs_map: dict[int, dict[str, int]]) 
 
 
 class LevelCanvasWidget(QWidget):
-    """Interactive grid canvas with smart multi-cell brick stamping, ghost preview, and moving groups."""
+    """Interactive grid canvas with multi-cell brick stamping, special /si sprites, and moving groups."""
 
     cell_selected = Signal(int, int)
     brick_picked = Signal(int, int, int)
@@ -216,7 +215,6 @@ class LevelCanvasWidget(QWidget):
         return None
 
     def _clear_overlapping_bricks(self, x0: int, y0: int, w: int, h: int) -> bool:
-        """Clear every resolved brick intersecting [x0..x0+w-1, y0..y0+h-1] and any stray tiles inside it."""
         changed = False
         height = len(self.grid)
         width = len(self.grid[0])
@@ -344,25 +342,30 @@ class LevelCanvasWidget(QWidget):
         painter: QPainter,
         rx: int,
         ry: int,
-        rw: int,
-        rh: int,
         tile_id: int,
         span_w: int,
         span_h: int,
     ) -> None:
-        pm = QPixmap()
-        if self.tileset_resolver is not None:
-            pm = self.tileset_resolver.get_brick_pixmap(tile_id, span_w, span_h, self.active_palette)
+        rw = span_w * self.cell_size
+        rh = span_h * self.cell_size
+        render = None
 
-        if not pm.isNull():
-            painter.drawPixmap(rx, ry, rw, rh, pm)
+        if self.tileset_resolver is not None:
+            render = self.tileset_resolver.get_brick_render(tile_id, span_w, span_h, self.active_palette)
+
+        if render is not None and not render.pixmap.isNull():
+            draw_x = rx + (render.offset_x * self.scale_factor)
+            draw_y = ry + (render.offset_y * self.scale_factor)
+            draw_w = render.native_w * self.scale_factor
+            draw_h = render.native_h * self.scale_factor
+            painter.drawPixmap(draw_x, draw_y, draw_w, draw_h, render.pixmap)
         else:
             fill_color = fallback_color_for_tile(tile_id, self.attrs_map)
             painter.fillRect(rx, ry, rw, rh, fill_color)
             painter.setPen(QPen(QColor("#22262E"), 1))
             painter.drawRect(rx, ry, rw, rh)
 
-        if self.show_tile_ids or pm.isNull():
+        if self.show_tile_ids or render is None or render.pixmap.isNull():
             painter.setPen(QColor("#FFFFFF"))
             painter.drawText(rx + 2, ry, rw - 4, rh, Qt.AlignCenter, str(tile_id))
 
@@ -398,37 +401,26 @@ class LevelCanvasWidget(QWidget):
         font = QFont("Consolas", max(6, 7 + self.scale_factor // 2), QFont.Bold)
         painter.setFont(font)
 
-        # Static layer bricks resolved via j.java's j.a() span rules
+        # Static layer bricks
         if self.tileset_resolver is not None:
             resolved_bricks = self.tileset_resolver.extract_bricks_from_grid(self.grid)
             for col, row, tile_id, span_w, span_h in resolved_bricks:
-                self._draw_brick_at(
-                    painter,
-                    col * cs,
-                    row * cs,
-                    span_w * cs,
-                    span_h * cs,
-                    tile_id,
-                    span_w,
-                    span_h,
-                )
+                self._draw_brick_at(painter, col * cs, row * cs, tile_id, span_w, span_h)
         else:
             for row in range(height):
                 for col in range(width):
                     tile_id = self.grid[row][col]
                     if tile_id > 0:
-                        self._draw_brick_at(painter, col * cs, row * cs, cs, cs, tile_id, 1, 1)
+                        self._draw_brick_at(painter, col * cs, row * cs, tile_id, 1, 1)
 
         # Moving group bricks (opcode 22 -> /l entries 68 + params[3])
         if self.show_moving_groups and self.moving_overlays:
             for gx, gy, tile_id, span_w, span_h in self.moving_overlays:
                 rx = int(round(gx * cs))
                 ry = int(round(gy * cs))
-                rw = span_w * cs
-                rh = span_h * cs
-                self._draw_brick_at(painter, rx, ry, rw, rh, tile_id, span_w, span_h)
+                self._draw_brick_at(painter, rx, ry, tile_id, span_w, span_h)
                 painter.setPen(QPen(QColor(255, 220, 120, 140), 1, Qt.DashLine))
-                painter.drawRect(rx, ry, rw, rh)
+                painter.drawRect(rx, ry, span_w * cs, span_h * cs)
 
         # Power-up & Star event markers
         for ev in self.events:
@@ -447,13 +439,12 @@ class LevelCanvasWidget(QWidget):
             if self.active_tile_id > 0:
                 ox, oy = self._clamped_stamp_origin(hc, hr)
                 rx, ry = ox * cs, oy * cs
-                rw, rh = self.stamp_w * cs, self.stamp_h * cs
                 painter.save()
                 painter.setOpacity(0.55)
-                self._draw_brick_at(painter, rx, ry, rw, rh, self.active_tile_id, self.stamp_w, self.stamp_h)
+                self._draw_brick_at(painter, rx, ry, self.active_tile_id, self.stamp_w, self.stamp_h)
                 painter.restore()
                 painter.setPen(QPen(QColor("#00FF99"), 2))
-                painter.drawRect(rx, ry, rw, rh)
+                painter.drawRect(rx, ry, self.stamp_w * cs, self.stamp_h * cs)
             else:
                 painter.setPen(QPen(QColor("#FF5252"), 2, Qt.DashLine))
                 painter.drawRect(hc * cs, hr * cs, cs, cs)
@@ -743,9 +734,9 @@ class MainWindow(QMainWindow):
         si_entries = self.archive_buffers.get(si_name)
         if not si_entries:
             si_entries = read_archive_bytes(self.jar_session.read_file(si_name))
-        if len(si_entries) > BRICK_TILESET_SI_ENTRY and si_entries[BRICK_TILESET_SI_ENTRY]:
+        if si_entries:
             self.tileset_resolver = BrickTilesetResolver(
-                si_entry_bytes=si_entries[BRICK_TILESET_SI_ENTRY],
+                si_entries=si_entries,
                 brick_attributes=self.level_model.brick_attributes,
                 brick_properties=self.level_model.brick_properties,
                 tileset_map=self.level_model.tileset_map,
@@ -902,7 +893,7 @@ class MainWindow(QMainWindow):
 
             self.dirty = False
             self.setWindowTitle(f"bbd2tools - {os.path.basename(path)}")
-            tex_status = "with BSprite brick textures (/si[8])" if self.tileset_resolver else "color-block mode"
+            tex_status = "with full /si BSprite textures" if self.tileset_resolver else "color-block mode"
             self.statusBar().showMessage(f"Loaded '{path}' ({tex_status}).")
         except Exception as exc:
             QMessageBox.critical(self, "Open JAR Error", str(exc))
@@ -1384,11 +1375,7 @@ class MainWindow(QMainWindow):
                 self.level_model = decode_levels_bytes(write_archive_bytes(self.archive_buffers[archive_name]))
                 self._rebuild_tileset_resolver()
                 self._refresh_level_editor()
-            elif (
-                archive_name.lstrip("/") == "si"
-                and row == BRICK_TILESET_SI_ENTRY
-                and self.level_model is not None
-            ):
+            elif archive_name.lstrip("/") == "si" and self.level_model is not None:
                 self._rebuild_tileset_resolver()
                 self._refresh_level_editor()
             elif archive_name.lstrip("/") == "s":

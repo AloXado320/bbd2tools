@@ -6,6 +6,7 @@ import os
 import struct
 import sys
 import traceback
+from dataclasses import dataclass
 from typing import Any
 
 try:
@@ -38,6 +39,22 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from parser import read_archive_entries
+
+
+SI_BUMPER_ENTRY = 6         # j.a[67] -> /si[6]  (t == 13 rolling bumper spheres, e.g. 242)
+SI_BRICK_TILESET_ENTRY = 8  # j.a[69] -> /si[8]  (base brick tileset)
+SI_FALLING_BLOCK_ENTRY = 12 # j.a[73] -> /si[12] (t == 12 falling/crushing blocks)
+SI_SWITCH_ENTRY = 29        # j.a[90] -> /si[29] (b[0] == 19 switch bricks)
+
+
+@dataclass(frozen=True)
+class BrickSpriteRender:
+    """Composed brick pixmap with native-pixel offset relative to the brick's top-left cell."""
+    pixmap: QPixmap
+    offset_x: int
+    offset_y: int
+    native_w: int
+    native_h: int
 
 
 def _qt_transform_for_flags(flags: int) -> QTransform:
@@ -408,6 +425,69 @@ class BSprite:
                     ny = oy - (dy + mh) if (flags & 2) != 0 else oy + dy
                 ops.append((target, nx, ny, next_flags))
 
+    def _ops_to_render_parts(
+        self,
+        ops: list[tuple[int, int, int, int]],
+        palette_idx: int,
+    ) -> list[tuple[QImage, int, int]]:
+        pal_idx = max(0, min(palette_idx, max(0, self.num_palettes - 1)))
+        parts: list[tuple[QImage, int, int]] = []
+        for mod_id, x, y, m_flags in ops:
+            mod_img = self.get_module_image(mod_id, pal_idx)
+            if mod_img.isNull():
+                continue
+            if (m_flags & 0x07) != 0:
+                mod_img = mod_img.transformed(_qt_transform_for_flags(m_flags))
+            parts.append((mod_img, x, y))
+        return parts
+
+    def collect_frame_render_parts(
+        self,
+        frame_idx: int,
+        ox: int = 0,
+        oy: int = 0,
+        palette_idx: int = 0,
+        flags: int = 0,
+    ) -> list[tuple[QImage, int, int]]:
+        """Collect transformed module images and their exact (x, y) coordinates for a frame."""
+        ops: list[tuple[int, int, int, int]] = []
+        self._collect_draw_ops(frame_idx, ox, oy, flags, ops)
+        return self._ops_to_render_parts(ops, palette_idx)
+
+    def collect_anim_render_parts(
+        self,
+        anim_idx: int,
+        aframe_idx: int = 0,
+        ox: int = 0,
+        oy: int = 0,
+        palette_idx: int = 0,
+        flags: int = 0,
+    ) -> list[tuple[QImage, int, int]]:
+        """Replicate d.a(anim, aframe, x, y, flags) to collect positioned module images."""
+        if not self.anim_aframe_count:
+            return self.collect_frame_render_parts(0, ox, oy, palette_idx, flags)
+
+        if anim_idx < 0 or anim_idx >= len(self.anim_aframe_count):
+            anim_idx = 0
+        count = self.anim_aframe_count[anim_idx]
+        if count <= 0:
+            return []
+
+        af = max(0, min(aframe_idx, count - 1))
+        n6 = self.anim_aframe_start[anim_idx] + af
+        if n6 >= len(self.aframe_id):
+            return []
+
+        af_flags = self.aframe_flags[n6]
+        frame_id = self.aframe_id[n6] | ((af_flags & 0xC0) << 2)
+        dx = self.aframe_ox[n6]
+        dy = self.aframe_oy[n6]
+        nx = ox - dx if (flags & 1) != 0 else ox + dx
+        ny = oy - dy if (flags & 2) != 0 else oy + dy
+        next_flags = flags ^ (af_flags & 0x0F)
+
+        return self.collect_frame_render_parts(frame_id, nx, ny, palette_idx, next_flags)
+
     def render_frame(
         self,
         frame_idx: int,
@@ -415,15 +495,14 @@ class BSprite:
         flags: int = 0,
         preserve_origin: bool = True,
     ) -> QImage:
-        """Render a frame into an ARGB32 QImage, preserving (0,0) tile alignment by default."""
+        """Render a frame into an ARGB32 QImage, preserving (0,0) alignment by default."""
         pal_idx = max(0, min(palette_idx, max(0, self.num_palettes - 1)))
         key = (frame_idx, pal_idx, flags & 0x07, preserve_origin)
         if key in self._frame_cache:
             return self._frame_cache[key]
 
-        ops: list[tuple[int, int, int, int]] = []
-        self._collect_draw_ops(frame_idx, 0, 0, flags, ops)
-        if not ops:
+        prepared = self.collect_frame_render_parts(frame_idx, 0, 0, pal_idx, flags)
+        if not prepared:
             empty = QImage()
             self._frame_cache[key] = empty
             return empty
@@ -432,22 +511,14 @@ class BSprite:
         min_y = 0 if preserve_origin else 10**6
         max_x = 1 if preserve_origin else -(10**6)
         max_y = 1 if preserve_origin else -(10**6)
-        prepared: list[tuple[QImage, int, int]] = []
 
-        for mod_id, x, y, m_flags in ops:
-            mod_img = self.get_module_image(mod_id, pal_idx)
-            if mod_img.isNull():
-                continue
-            if (m_flags & 0x07) != 0:
-                mod_img = mod_img.transformed(_qt_transform_for_flags(m_flags))
-            w, h = mod_img.width(), mod_img.height()
+        for mod_img, x, y in prepared:
             min_x = min(min_x, x)
             min_y = min(min_y, y)
-            max_x = max(max_x, x + w)
-            max_y = max(max_y, y + h)
-            prepared.append((mod_img, x, y))
+            max_x = max(max_x, x + mod_img.width())
+            max_y = max(max_y, y + mod_img.height())
 
-        if not prepared or max_x <= min_x or max_y <= min_y:
+        if max_x <= min_x or max_y <= min_y:
             empty = QImage()
             self._frame_cache[key] = empty
             return empty
@@ -464,39 +535,57 @@ class BSprite:
 
 
 class BrickTilesetResolver:
-    """Resolves tile IDs from /l against /si entry 8 (a[69]) and /bg0X backgrounds."""
+    """Resolves all brick visuals from /l against /si entries (a[67], a[69], a[73], a[81..90])."""
 
     def __init__(
         self,
-        si_entry_bytes: bytes,
+        si_entries: list[bytes],
         brick_attributes: list[dict[str, int]],
         brick_properties: list[dict[str, Any]],
         tileset_map: dict[str, Any] | None,
     ) -> None:
-        self.sprite = BSprite(si_entry_bytes)
+        self._si_entries = si_entries
+        self._si_sprites: dict[int, BSprite] = {}
+
+        base_sprite = self.get_si_sprite(SI_BRICK_TILESET_ENTRY)
+        if base_sprite is None:
+            raise ValueError(f"Missing brick tileset sprite at /si[{SI_BRICK_TILESET_ENTRY}].")
+        self.sprite: BSprite = base_sprite
+
         self.attrs_by_id: dict[int, dict[str, int]] = {
             int(item["tile_id"]): item for item in brick_attributes
         }
         self.tileset_grid: list[list[int]] = tileset_map["grid"] if tileset_map else []
-        # (material_type, shape_variant) -> (rule_w, rule_h), where 0 means scan to var 14 / 15
+
+        # (material_type, shape_variant) -> full tag 2 row from /l[1] (j.j[f][...])
+        self.brick_defs: dict[tuple[int, int], list[int]] = {}
         self.brick_rules: dict[tuple[int, int], tuple[int, int]] = {}
         self.world_configs: list[list[int]] = []
 
         for rec in brick_properties:
             tag = int(rec.get("tag", -1))
-            vals = rec.get("values", [])
+            vals = [int(v) for v in rec.get("values", [])]
             if tag == 2 and len(vals) >= 8:
-                mat = int(vals[1])
-                var = int(vals[2])
-                rule_w = int(vals[6])
-                rule_h = int(vals[7])
-                self.brick_rules[(mat, var)] = (rule_w, rule_h)
+                mat = vals[1]
+                var = vals[2]
+                self.brick_defs[(mat, var)] = vals
+                self.brick_rules[(mat, var)] = (vals[6], vals[7])
             elif tag == 6 and len(vals) >= 5:
-                self.world_configs.append([int(v) for v in vals])
+                self.world_configs.append(vals)
 
         self._patch_lookup: dict[int, tuple[int, int]] = {}
         self._build_patch_lookup()
-        self._pixmap_cache: dict[tuple[int, int, int, int], QPixmap] = {}
+        self._render_cache: dict[tuple[int, int, int, int], BrickSpriteRender] = {}
+
+    def get_si_sprite(self, entry_idx: int) -> BSprite | None:
+        """Lazy-load any BSprite entry from /si by its archive index."""
+        if entry_idx in self._si_sprites:
+            return self._si_sprites[entry_idx]
+        if 0 <= entry_idx < len(self._si_entries) and self._si_entries[entry_idx]:
+            sp = BSprite(self._si_entries[entry_idx])
+            self._si_sprites[entry_idx] = sp
+            return sp
+        return None
 
     def _build_patch_lookup(self) -> None:
         if not self.tileset_grid:
@@ -514,22 +603,24 @@ class BrickTilesetResolver:
                 raw_byte = int(attr["raw_byte"]) & 0xFF
                 self._patch_lookup[raw_byte] = (col, row)
 
-    def get_brick_rule(self, tile_id: int) -> tuple[int, int] | None:
-        """Return (rule_w, rule_h) from tag 2 of brick_properties, or None if complement/invalid."""
+    def get_brick_def(self, tile_id: int) -> list[int] | None:
         attr = self.attrs_by_id.get(tile_id)
         if not attr:
             return None
-        mat = int(attr["material_type"])
-        var = int(attr["shape_variant"])
-        return self.brick_rules.get((mat, var))
+        return self.brick_defs.get((int(attr["material_type"]), int(attr["shape_variant"])))
+
+    def get_brick_rule(self, tile_id: int) -> tuple[int, int] | None:
+        attr = self.attrs_by_id.get(tile_id)
+        if not attr:
+            return None
+        return self.brick_rules.get((int(attr["material_type"]), int(attr["shape_variant"])))
 
     def is_valid_brick_anchor(self, tile_id: int) -> bool:
         """Return True only for real game-defined brick anchors (excludes Var:0/14/15 complements)."""
         attr = self.attrs_by_id.get(tile_id)
         if not attr:
             return False
-        var = int(attr["shape_variant"])
-        if var in (14, 15):
+        if int(attr["shape_variant"]) in (14, 15):
             return False
         return self.get_brick_rule(tile_id) is not None
 
@@ -537,7 +628,6 @@ class BrickTilesetResolver:
         """Return sorted canonical tile IDs for all real bricks defined in /l[1] (no complements or dupes)."""
         seen_raw: dict[int, int] = {}
 
-        # Prefer tile IDs directly anchored in tileset_map (/l[67])
         if self.tileset_grid:
             num_cols = len(self.tileset_grid[0])
             num_rows = len(self.tileset_grid)
@@ -549,7 +639,6 @@ class BrickTilesetResolver:
                     raw_byte = int(self.attrs_by_id[tid]["raw_byte"]) & 0xFF
                     seen_raw[raw_byte] = tid
 
-        # Include any valid anchor from /l[0] not already mapped via tileset_map
         for tid in sorted(self.attrs_by_id.keys()):
             if not self.is_valid_brick_anchor(tid):
                 continue
@@ -587,7 +676,6 @@ class BrickTilesetResolver:
         return (w, w, w, h, h, h)
 
     def get_size_mode_label(self, tile_id: int) -> str:
-        """Short human-readable size descriptor (e.g. 1x1, 2x1, Wx1, 1xH, WxH)."""
         min_w, max_w, _, min_h, max_h, _ = self.get_stamp_constraints(tile_id)
         w_lbl = "W" if max_w > min_w else str(min_w)
         h_lbl = "H" if max_h > min_h else str(min_h)
@@ -639,12 +727,10 @@ class BrickTilesetResolver:
                 return cand
             return 0
 
-        # Slopes (var 7..10, mat < 5): 2 horizontal tiles [c[n7][n8], c[n7+1][n8]]
         if 7 <= var <= 10 and mat < 5:
             stamp[0][1] = safe_complement(n7 + 1, n8)
             return stamp
 
-        # Populate all cells from the 3x3 tileset patch
         for cy in range(h):
             dy = 0 if cy == 0 else (2 if cy == h - 1 else 1)
             for cx in range(w):
@@ -653,7 +739,6 @@ class BrickTilesetResolver:
                 dx = 0 if cx == 0 else (2 if cx == w - 1 else 1)
                 stamp[cy][cx] = safe_complement(n7 + dx, n8 + dy)
 
-        # Guarantee valid horizontal terminator (Var:14) at (w - 1, 0) when width is variable
         if rule_w == 0 and w >= 2:
             end_x_tid = stamp[0][w - 1]
             end_x_attr = self.attrs_by_id.get(end_x_tid)
@@ -662,7 +747,6 @@ class BrickTilesetResolver:
                 if fallback_14 > 0:
                     stamp[0][w - 1] = fallback_14
 
-        # Guarantee valid vertical terminator (Var:15) at (0, h - 1) when height is variable
         if rule_h == 0 and h >= 2:
             end_y_tid = stamp[h - 1][0]
             end_y_attr = self.attrs_by_id.get(end_y_tid)
@@ -674,10 +758,7 @@ class BrickTilesetResolver:
         return stamp
 
     def extract_bricks_from_grid(self, grid: list[list[int]]) -> list[tuple[int, int, int, int, int]]:
-        """Replicate j.a(short[][], short[][], int) in j.java to resolve multi-cell bricks.
-
-        Returns list of (col, row, tile_id, span_w, span_h).
-        """
+        """Replicate j.a(short[][], short[][], int) in j.java to resolve multi-cell bricks."""
         if not grid or not grid[0]:
             return []
 
@@ -698,8 +779,7 @@ class BrickTilesetResolver:
                 if attr is None:
                     continue
 
-                var = int(attr["shape_variant"])
-                if var in (14, 15):
+                if int(attr["shape_variant"]) in (14, 15):
                     continue
 
                 rule = self.get_brick_rule(tile_id)
@@ -760,11 +840,130 @@ class BrickTilesetResolver:
         return bricks
 
     def get_world_palette(self, world_index: int) -> int:
-        if 0 <= world_index < len(self.world_configs) and len(self.world_configs[world_index]) > 4:
-            pal = int(self.world_configs[world_index][4])
+        """Return world brick palette j.m[world][5] as used by a.java (a[69].c(j.m[j.cI][5]))."""
+        if 0 <= world_index < len(self.world_configs) and len(self.world_configs[world_index]) > 5:
+            pal = int(self.world_configs[world_index][5])
             if 0 <= pal < self.sprite.num_palettes:
                 return pal
         return world_index % max(1, self.sprite.num_palettes)
+
+    def get_brick_render(
+        self,
+        tile_id: int,
+        span_w: int = 1,
+        span_h: int = 1,
+        palette_idx: int = 0,
+    ) -> BrickSpriteRender:
+        """Compose base /si[8] tiles plus special /si[6], /si[12], /si[29], and /si[20+j[f][8]] sprites."""
+        pal_idx = max(0, min(palette_idx, max(0, self.sprite.num_palettes - 1)))
+        key = (tile_id, span_w, span_h, pal_idx)
+        if key in self._render_cache:
+            return self._render_cache[key]
+
+        empty_res = BrickSpriteRender(QPixmap(), 0, 0, span_w * 10, span_h * 10)
+        attr = self.attrs_by_id.get(tile_id)
+        if not attr:
+            self._render_cache[key] = empty_res
+            return empty_res
+
+        bdef = self.get_brick_def(tile_id)
+        brick_t = bdef[3] if bdef and len(bdef) > 3 else -1
+        behavior = bdef[5] if bdef and len(bdef) > 5 else -1
+        overlay_offset = bdef[8] if bdef and len(bdef) > 8 else -1
+        overlay_anim = bdef[9] if bdef and len(bdef) > 9 else 0
+
+        parts: list[tuple[QImage, int, int]] = []
+
+        # 1. Rolling bumper sphere (t == 13): g.java draws j.a[67] (/si[6]) frame 0 centered on brick
+        if brick_t == 13:
+            bumper_sp = self.get_si_sprite(SI_BUMPER_ENTRY)
+            if bumper_sp is not None:
+                bx = (span_w * 5) - 10
+                by = (span_h * 5) - 10
+                parts.extend(bumper_sp.collect_frame_render_parts(0, bx, by, palette_idx=0))
+
+        # 2. Falling / crushing block (t == 12): e.java case 11 draws j.a[73] (/si[12]) anim 1
+        elif brick_t == 12:
+            fall_sp = self.get_si_sprite(SI_FALLING_BLOCK_ENTRY)
+            if fall_sp is not None:
+                parts.extend(fall_sp.collect_anim_render_parts(1, 0, 0, 0, palette_idx=0))
+
+        # 3. Standard bricks, switches (b[0] == 19), and animated brick overlays (j[f][8] >= 0)
+        else:
+            raw_byte = int(attr["raw_byte"]) & 0xFF
+            anchor = self._patch_lookup.get(raw_byte)
+            mat = int(attr["material_type"])
+            var = int(attr["shape_variant"])
+
+            if anchor is not None and self.tileset_grid:
+                n7, n8 = anchor
+                num_cols = len(self.tileset_grid[0])
+                num_rows = len(self.tileset_grid)
+
+                def add_base_tile(col_idx: int, row_idx: int, dx_px: int, dy_px: int) -> None:
+                    if 0 <= col_idx < num_cols and 0 <= row_idx < num_rows:
+                        val = self.tileset_grid[row_idx][col_idx]
+                        if val > 0:
+                            parts.extend(
+                                self.sprite.collect_frame_render_parts(val - 1, dx_px, dy_px, palette_idx=pal_idx)
+                            )
+
+                if 7 <= var <= 10 and mat < 5:
+                    add_base_tile(n7, n8, 0, 0)
+                    add_base_tile(n7 + 1, n8, 10, 0)
+                else:
+                    for cx in range(span_w):
+                        dx = 0 if cx == 0 else (2 if cx == span_w - 1 else 1)
+                        for cy in range(span_h):
+                            dy = 0 if cy == 0 else (2 if cy == span_h - 1 else 1)
+                            add_base_tile(n7 + dx, n8 + dy, cx * 10, cy * 10)
+
+            # Switch bricks (a.java b(Graphics): j.a[90] = /si[29] frames 0, 1, 2)
+            if behavior == 19:
+                sw_sp = self.get_si_sprite(SI_SWITCH_ENTRY)
+                if sw_sp is not None:
+                    for k in range(span_w):
+                        f_id = 0 if k == 0 else (2 if k == span_w - 1 else 1)
+                        parts.extend(sw_sp.collect_frame_render_parts(f_id, k * 10, 0, palette_idx=0))
+
+            # Special animated sprite overlay (a.java constructor: slot = 81 + j[f][8] -> /si[20 + j[f][8]])
+            if overlay_offset >= 0:
+                ov_sp = self.get_si_sprite(20 + overlay_offset)
+                if ov_sp is not None:
+                    is_centered = behavior in (12, 13, 14, 20)
+                    anim_id = 0 if is_centered else overlay_anim
+                    ox = (span_w * 5) if is_centered else 0
+                    oy = (span_h * 5) if is_centered else 0
+                    parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, palette_idx=0))
+
+        if not parts:
+            self._render_cache[key] = empty_res
+            return empty_res
+
+        min_x = min(0, *(x for _, x, _ in parts))
+        min_y = min(0, *(y for _, _, y in parts))
+        max_x = max(span_w * 10, *(x + img.width() for img, x, _ in parts))
+        max_y = max(span_h * 10, *(y + img.height() for img, _, y in parts))
+
+        native_w = max(1, max_x - min_x)
+        native_h = max(1, max_y - min_y)
+        canvas = QImage(native_w, native_h, QImage.Format_ARGB32)
+        canvas.fill(0x00000000)
+
+        p = QPainter(canvas)
+        for img, x, y in parts:
+            p.drawImage(x - min_x, y - min_y, img)
+        p.end()
+
+        res = BrickSpriteRender(
+            pixmap=QPixmap.fromImage(canvas),
+            offset_x=min_x,
+            offset_y=min_y,
+            native_w=native_w,
+            native_h=native_h,
+        )
+        self._render_cache[key] = res
+        return res
 
     def get_brick_pixmap(
         self,
@@ -773,64 +972,7 @@ class BrickTilesetResolver:
         span_h: int = 1,
         palette_idx: int = 0,
     ) -> QPixmap:
-        pal_idx = max(0, min(palette_idx, max(0, self.sprite.num_palettes - 1)))
-        key = (tile_id, span_w, span_h, pal_idx)
-        if key in self._pixmap_cache:
-            return self._pixmap_cache[key]
-
-        attr = self.attrs_by_id.get(tile_id)
-        if not attr or not self.tileset_grid:
-            return QPixmap()
-
-        raw_byte = int(attr["raw_byte"]) & 0xFF
-        anchor = self._patch_lookup.get(raw_byte)
-        if anchor is None:
-            return QPixmap()
-
-        n7, n8 = anchor
-        mat = int(attr["material_type"])
-        var = int(attr["shape_variant"])
-
-        num_cols = len(self.tileset_grid[0])
-        num_rows = len(self.tileset_grid)
-
-        def frame_img(col_idx: int, row_idx: int) -> QImage:
-            if 0 <= col_idx < num_cols and 0 <= row_idx < num_rows:
-                val = self.tileset_grid[row_idx][col_idx]
-                if val > 0:
-                    return self.sprite.render_frame(val - 1, pal_idx, preserve_origin=True)
-            return QImage()
-
-        if 7 <= var <= 10 and mat < 5:
-            canvas = QImage(20, 10, QImage.Format_ARGB32)
-            canvas.fill(0x00000000)
-            p = QPainter(canvas)
-            left_img = frame_img(n7, n8)
-            right_img = frame_img(n7 + 1, n8)
-            if not left_img.isNull():
-                p.drawImage(0, 0, left_img)
-            if not right_img.isNull():
-                p.drawImage(10, 0, right_img)
-            p.end()
-            pm = QPixmap.fromImage(canvas)
-            self._pixmap_cache[key] = pm
-            return pm
-
-        canvas = QImage(span_w * 10, span_h * 10, QImage.Format_ARGB32)
-        canvas.fill(0x00000000)
-        p = QPainter(canvas)
-        for cx in range(span_w):
-            dx = 0 if cx == 0 else (2 if cx == span_w - 1 else 1)
-            for cy in range(span_h):
-                dy = 0 if cy == 0 else (2 if cy == span_h - 1 else 1)
-                patch = frame_img(n7 + dx, n8 + dy)
-                if not patch.isNull():
-                    p.drawImage(cx * 10, cy * 10, patch)
-        p.end()
-
-        pm = QPixmap.fromImage(canvas)
-        self._pixmap_cache[key] = pm
-        return pm
+        return self.get_brick_render(tile_id, span_w, span_h, palette_idx).pixmap
 
     def get_world_bg_name(self, world_index: int) -> str:
         if 0 <= world_index < len(self.world_configs):

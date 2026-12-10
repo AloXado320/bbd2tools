@@ -976,6 +976,285 @@ class BSprite:
         p.end()
         return canvas
 
+    def _rebuild_frame_starts(self) -> None:
+        self.frame_fmod_start = []
+        acc = 0
+        for cnt in self.frame_fmod_count:
+            self.frame_fmod_start.append(acc)
+            acc += cnt
+
+    def _rebuild_anim_starts(self) -> None:
+        self.anim_aframe_start = []
+        acc = 0
+        for cnt in self.anim_aframe_count:
+            self.anim_aframe_start.append(acc)
+            acc += cnt
+
+    def get_frame_entries(self, frame_idx: int) -> list[dict[str, int | bool]]:
+        """Return decoded frame-module entries belonging to frame_idx."""
+        if not (0 <= frame_idx < len(self.frame_fmod_count)):
+            return []
+        start = self.frame_fmod_start[frame_idx]
+        count = self.frame_fmod_count[frame_idx]
+        entries: list[dict[str, int | bool]] = []
+        for i in range(count):
+            idx = start + i
+            fm_flags = self.fmod_flags[idx]
+            target = self.fmod_id[idx] | ((fm_flags & 0xC0) << 2)
+            entries.append({
+                "target": target,
+                "is_subframe": bool(fm_flags & 0x10),
+                "ox": self.fmod_ox[idx],
+                "oy": self.fmod_oy[idx],
+                "transform": fm_flags & 0x07,
+                "raw_flags": fm_flags,
+            })
+        return entries
+
+    def update_frame_entry(
+        self,
+        frame_idx: int,
+        local_idx: int,
+        target: int,
+        ox: int,
+        oy: int,
+        transform: int,
+        is_subframe: bool,
+    ) -> None:
+        if not (0 <= frame_idx < len(self.frame_fmod_count)):
+            raise IndexError(f"Frame index out of range: {frame_idx}")
+        count = self.frame_fmod_count[frame_idx]
+        if not (0 <= local_idx < count):
+            raise IndexError(f"Frame-module index out of range: {local_idx}")
+
+        idx = self.frame_fmod_start[frame_idx] + local_idx
+        target = max(0, min(1023, int(target)))
+        ox = max(-128, min(127, int(ox)))
+        oy = max(-128, min(127, int(oy)))
+        transform = int(transform) & 0x07
+
+        preserved = self.fmod_flags[idx] & 0x28
+        high_bits = (target >> 2) & 0xC0
+        sub_bit = 0x10 if is_subframe else 0x00
+
+        self.fmod_id[idx] = target & 0xFF
+        self.fmod_ox[idx] = ox
+        self.fmod_oy[idx] = oy
+        self.fmod_flags[idx] = preserved | high_bits | sub_bit | transform
+        self.clear_caches()
+
+    def add_frame_entry(
+        self,
+        frame_idx: int,
+        target: int = 0,
+        ox: int = 0,
+        oy: int = 0,
+        transform: int = 0,
+        is_subframe: bool = False,
+    ) -> int:
+        if not (0 <= frame_idx < len(self.frame_fmod_count)):
+            raise IndexError(f"Frame index out of range: {frame_idx}")
+        count = self.frame_fmod_count[frame_idx]
+        if count >= 255:
+            raise ValueError("A single frame cannot exceed 255 frame-modules.")
+
+        insert_pos = self.frame_fmod_start[frame_idx] + count
+        target = max(0, min(1023, int(target)))
+        flags = ((target >> 2) & 0xC0) | (0x10 if is_subframe else 0x00) | (int(transform) & 0x07)
+
+        self.fmod_id.insert(insert_pos, target & 0xFF)
+        self.fmod_ox.insert(insert_pos, max(-128, min(127, int(ox))))
+        self.fmod_oy.insert(insert_pos, max(-128, min(127, int(oy))))
+        self.fmod_flags.insert(insert_pos, flags)
+        self.frame_fmod_count[frame_idx] = count + 1
+        self._rebuild_frame_starts()
+        self.clear_caches()
+        return count
+
+    def remove_frame_entry(self, frame_idx: int, local_idx: int) -> None:
+        if not (0 <= frame_idx < len(self.frame_fmod_count)):
+            raise IndexError(f"Frame index out of range: {frame_idx}")
+        count = self.frame_fmod_count[frame_idx]
+        if not (0 <= local_idx < count):
+            raise IndexError(f"Frame-module index out of range: {local_idx}")
+
+        pos = self.frame_fmod_start[frame_idx] + local_idx
+        del self.fmod_id[pos]
+        del self.fmod_ox[pos]
+        del self.fmod_oy[pos]
+        del self.fmod_flags[pos]
+        self.frame_fmod_count[frame_idx] = count - 1
+        self._rebuild_frame_starts()
+        self.clear_caches()
+
+    def move_frame_entry(self, frame_idx: int, local_idx: int, delta: int) -> int:
+        if not (0 <= frame_idx < len(self.frame_fmod_count)):
+            return local_idx
+        count = self.frame_fmod_count[frame_idx]
+        new_local = local_idx + delta
+        if not (0 <= local_idx < count and 0 <= new_local < count):
+            return local_idx
+
+        base = self.frame_fmod_start[frame_idx]
+        a, b = base + local_idx, base + new_local
+        for arr in (self.fmod_id, self.fmod_ox, self.fmod_oy, self.fmod_flags):
+            arr[a], arr[b] = arr[b], arr[a]
+        self.clear_caches()
+        return new_local
+
+    def get_anim_entries(self, anim_idx: int) -> list[dict[str, int]]:
+        """Return decoded anim-frame entries belonging to anim_idx."""
+        if not (0 <= anim_idx < len(self.anim_aframe_count)):
+            return []
+        start = self.anim_aframe_start[anim_idx]
+        count = self.anim_aframe_count[anim_idx]
+        entries: list[dict[str, int]] = []
+        for i in range(count):
+            idx = start + i
+            af_flags = self.aframe_flags[idx]
+            frame_id = self.aframe_id[idx] | ((af_flags & 0xC0) << 2)
+            entries.append({
+                "frame_id": frame_id,
+                "dur": self.aframe_dur[idx],
+                "ox": self.aframe_ox[idx],
+                "oy": self.aframe_oy[idx],
+                "transform": af_flags & 0x07,
+                "raw_flags": af_flags,
+            })
+        return entries
+
+    def update_anim_entry(
+        self,
+        anim_idx: int,
+        local_idx: int,
+        frame_id: int,
+        dur: int,
+        ox: int,
+        oy: int,
+        transform: int,
+    ) -> None:
+        if not (0 <= anim_idx < len(self.anim_aframe_count)):
+            raise IndexError(f"Animation index out of range: {anim_idx}")
+        count = self.anim_aframe_count[anim_idx]
+        if not (0 <= local_idx < count):
+            raise IndexError(f"Anim-frame index out of range: {local_idx}")
+
+        idx = self.anim_aframe_start[anim_idx] + local_idx
+        frame_id = max(0, min(1023, int(frame_id)))
+        dur = max(0, min(255, int(dur)))
+        ox = max(-128, min(127, int(ox)))
+        oy = max(-128, min(127, int(oy)))
+        transform = int(transform) & 0x07
+
+        preserved = self.aframe_flags[idx] & 0x38
+        high_bits = (frame_id >> 2) & 0xC0
+
+        self.aframe_id[idx] = frame_id & 0xFF
+        self.aframe_dur[idx] = dur
+        self.aframe_ox[idx] = ox
+        self.aframe_oy[idx] = oy
+        self.aframe_flags[idx] = preserved | high_bits | transform
+        self.clear_caches()
+
+    def add_anim_entry(
+        self,
+        anim_idx: int,
+        frame_id: int = 0,
+        dur: int = 2,
+        ox: int = 0,
+        oy: int = 0,
+        transform: int = 0,
+    ) -> int:
+        if not (0 <= anim_idx < len(self.anim_aframe_count)):
+            raise IndexError(f"Animation index out of range: {anim_idx}")
+        count = self.anim_aframe_count[anim_idx]
+        if count >= 255:
+            raise ValueError("A single animation cannot exceed 255 anim-frames.")
+
+        insert_pos = self.anim_aframe_start[anim_idx] + count
+        frame_id = max(0, min(1023, int(frame_id)))
+        flags = ((frame_id >> 2) & 0xC0) | (int(transform) & 0x07)
+
+        self.aframe_id.insert(insert_pos, frame_id & 0xFF)
+        self.aframe_dur.insert(insert_pos, max(0, min(255, int(dur))))
+        self.aframe_ox.insert(insert_pos, max(-128, min(127, int(ox))))
+        self.aframe_oy.insert(insert_pos, max(-128, min(127, int(oy))))
+        self.aframe_flags.insert(insert_pos, flags)
+        self.anim_aframe_count[anim_idx] = count + 1
+        self._rebuild_anim_starts()
+        self.clear_caches()
+        return count
+
+    def remove_anim_entry(self, anim_idx: int, local_idx: int) -> None:
+        if not (0 <= anim_idx < len(self.anim_aframe_count)):
+            raise IndexError(f"Animation index out of range: {anim_idx}")
+        count = self.anim_aframe_count[anim_idx]
+        if not (0 <= local_idx < count):
+            raise IndexError(f"Anim-frame index out of range: {local_idx}")
+
+        pos = self.anim_aframe_start[anim_idx] + local_idx
+        del self.aframe_id[pos]
+        del self.aframe_dur[pos]
+        del self.aframe_ox[pos]
+        del self.aframe_oy[pos]
+        del self.aframe_flags[pos]
+        self.anim_aframe_count[anim_idx] = count - 1
+        self._rebuild_anim_starts()
+        self.clear_caches()
+
+    def move_anim_entry(self, anim_idx: int, local_idx: int, delta: int) -> int:
+        if not (0 <= anim_idx < len(self.anim_aframe_count)):
+            return local_idx
+        count = self.anim_aframe_count[anim_idx]
+        new_local = local_idx + delta
+        if not (0 <= local_idx < count and 0 <= new_local < count):
+            return local_idx
+
+        base = self.anim_aframe_start[anim_idx]
+        a, b = base + local_idx, base + new_local
+        for arr in (self.aframe_id, self.aframe_dur, self.aframe_ox, self.aframe_oy, self.aframe_flags):
+            arr[a], arr[b] = arr[b], arr[a]
+        self.clear_caches()
+        return new_local
+
+    def _compose_parts_with_origin(
+        self,
+        parts: list[tuple[QImage, int, int]],
+    ) -> tuple[QImage, int, int]:
+        if not parts:
+            return QImage(), 0, 0
+        min_x = min(0, *(x for _, x, _ in parts))
+        min_y = min(0, *(y for _, _, y in parts))
+        max_x = max(1, *(x + img.width() for img, x, _ in parts))
+        max_y = max(1, *(y + img.height() for img, _, y in parts))
+        canvas = QImage(max_x - min_x, max_y - min_y, QImage.Format_ARGB32)
+        canvas.fill(0x00000000)
+        p = QPainter(canvas)
+        for img, x, y in parts:
+            p.drawImage(x - min_x, y - min_y, img)
+        p.end()
+        return canvas, -min_x, -min_y
+
+    def render_frame_with_origin(
+        self,
+        frame_idx: int,
+        palette_idx: int = 0,
+        flags: int = 0,
+    ) -> tuple[QImage, int, int]:
+        """Render frame including its (0, 0) anchor and return (image, origin_x, origin_y)."""
+        parts = self.collect_frame_render_parts(frame_idx, 0, 0, palette_idx, flags)
+        return self._compose_parts_with_origin(parts)
+
+    def render_anim_frame_with_origin(
+        self,
+        anim_idx: int,
+        aframe_idx: int = 0,
+        palette_idx: int = 0,
+    ) -> tuple[QImage, int, int]:
+        """Render animation step including its (0, 0) anchor and return (image, origin_x, origin_y)."""
+        parts = self.collect_anim_render_parts(anim_idx, aframe_idx, 0, 0, palette_idx)
+        return self._compose_parts_with_origin(parts)
+
     def render_frame(
         self,
         frame_idx: int,

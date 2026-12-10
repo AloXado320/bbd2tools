@@ -12,19 +12,37 @@ from src.sprite_loader import (
 
 SPRITE_ARCHIVES = ("si", "sm", "sb", "d1")
 
+TRANSFORM_LABELS: tuple[tuple[int, str], ...] = (
+    (0, "0 - None"),
+    (1, "1 - Flip H"),
+    (2, "2 - Flip V"),
+    (3, "3 - Flip HV (180)"),
+    (4, "4 - Rot 90"),
+    (5, "5 - Flip H + Rot 90"),
+    (6, "6 - Flip H + Rot 270"),
+    (7, "7 - Rot 270"),
+)
+
 
 class SpritePreviewWidget(QtWidgets.QWidget):
-    """Checkerboard preview canvas for displaying a scaled QImage."""
+    """Checkerboard preview canvas for displaying a scaled QImage with optional (0, 0) origin crosshair."""
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self._image: QtGui.QImage = QtGui.QImage()
+        self._origin: tuple[int, int] | None = None
+        self._show_origin: bool = True
         self._scale: int = 2
         self.setMinimumSize(220, 200)
 
-    def set_image(self, img: QtGui.QImage) -> None:
+    def set_image(self, img: QtGui.QImage, origin: tuple[int, int] | None = None) -> None:
         self._image = img
+        self._origin = origin
         self._update_bounds()
+        self.update()
+
+    def set_show_origin(self, enabled: bool) -> None:
+        self._show_origin = enabled
         self.update()
 
     def set_scale(self, factor: int) -> None:
@@ -37,8 +55,8 @@ class SpritePreviewWidget(QtWidgets.QWidget):
             self.setMinimumSize(220, 200)
             self.resize(220, 200)
             return
-        w = max(220, self._image.width() * self._scale + 32)
-        h = max(200, self._image.height() * self._scale + 32)
+        w = max(220, self._image.width() * self._scale + 36)
+        h = max(200, self._image.height() * self._scale + 36)
         self.setMinimumSize(w, h)
         self.resize(w, h)
 
@@ -65,6 +83,14 @@ class SpritePreviewWidget(QtWidgets.QWidget):
         painter.drawPixmap(ox, oy, dw, dh, pm)
         painter.setPen(QtGui.QPen(QtGui.QColor("#5C677A"), 1, QtCore.Qt.DashLine))
         painter.drawRect(ox, oy, dw, dh)
+
+        if self._show_origin and self._origin is not None:
+            px = ox + self._origin[0] * self._scale
+            py = oy + self._origin[1] * self._scale
+            painter.setPen(QtGui.QPen(QtGui.QColor(0, 229, 255, 190), 1))
+            painter.drawLine(px - 10, py, px + 10, py)
+            painter.drawLine(px, py - 10, px, py + 10)
+            painter.drawEllipse(px - 2, py - 2, 4, 4)
 
 
 class PaletteSwatchesWidget(QtWidgets.QWidget):
@@ -129,7 +155,7 @@ class PaletteSwatchesWidget(QtWidgets.QWidget):
 
 
 class SpriteEditorTab(QtWidgets.QWidget):
-    """BSprite viewer, animation player, palette editor, module replacer, and paired alpha map editor."""
+    """BSprite viewer, animation player, palette editor, module/alpha replacer, and frame/anim editor."""
 
     sprite_modified = QtCore.Signal(str, int, bytes)  # (archive_name, entry_idx, new_raw_bytes)
     status_message = QtCore.Signal(str)
@@ -143,10 +169,16 @@ class SpriteEditorTab(QtWidgets.QWidget):
         self._sprite: BSprite | None = None
         self._anim_step: int = 0
         self._anim_tick: int = 0
+        self._pending_emit_reason: str | None = None
 
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self._on_anim_tick)
+
+        self._debounce_timer = QtCore.QTimer(self)
+        self._debounce_timer.setSingleShot(True)
+        self._debounce_timer.setInterval(220)
+        self._debounce_timer.timeout.connect(self._flush_pending_emit)
 
         self._build_ui()
 
@@ -193,7 +225,7 @@ class SpriteEditorTab(QtWidgets.QWidget):
         row1.addStretch(1)
         layout.addLayout(row1)
 
-        # Row 2: Playback, Alpha Map controls, Import/Export actions (compact for 800x600)
+        # Row 2: Playback, Origin/Alpha toggles, Import/Export actions
         row2 = QtWidgets.QHBoxLayout()
         row2.setSpacing(4)
 
@@ -201,6 +233,11 @@ class SpriteEditorTab(QtWidgets.QWidget):
         self.btn_play.setEnabled(False)
         self.btn_play.clicked.connect(self._toggle_anim_playback)
         row2.addWidget(self.btn_play)
+
+        self.chk_origin = QtWidgets.QCheckBox("Origin")
+        self.chk_origin.setChecked(True)
+        self.chk_origin.toggled.connect(self.preview_origin_toggled)
+        row2.addWidget(self.chk_origin)
 
         self.chk_apply_alpha = QtWidgets.QCheckBox("Alpha")
         self.chk_apply_alpha.setChecked(True)
@@ -244,13 +281,13 @@ class SpriteEditorTab(QtWidgets.QWidget):
 
         layout.addLayout(row2)
 
-        # Full-width slim info label
         self.lbl_info = QtWidgets.QLabel("Open a JAR file to browse BSprite resources.")
         layout.addWidget(self.lbl_info)
 
         # Main 3-pane splitter
         splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
 
+        # Left: Item list
         left_box = QtWidgets.QGroupBox("Items")
         left_layout = QtWidgets.QVBoxLayout(left_box)
         left_layout.setContentsMargins(4, 6, 4, 4)
@@ -259,6 +296,7 @@ class SpriteEditorTab(QtWidgets.QWidget):
         left_layout.addWidget(self.item_list)
         splitter.addWidget(left_box)
 
+        # Center: Preview canvas
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(False)
         scroll.setAlignment(QtCore.Qt.AlignCenter)
@@ -266,9 +304,20 @@ class SpriteEditorTab(QtWidgets.QWidget):
         scroll.setWidget(self.preview)
         splitter.addWidget(scroll)
 
-        pal_box = QtWidgets.QGroupBox("Palette Editor (Click Color)")
-        pal_layout = QtWidgets.QVBoxLayout(pal_box)
-        pal_layout.setContentsMargins(4, 6, 4, 4)
+        # Right: Tabbed Inspector (Palette + Frame/Anim Editor)
+        self.right_tabs = QtWidgets.QTabWidget()
+        self.right_tabs.setMinimumWidth(220)
+        self.right_tabs.addTab(self._build_palette_panel(), "Palette")
+        self.right_tabs.addTab(self._build_structure_panel(), "Frame / Anim")
+        splitter.addWidget(self.right_tabs)
+
+        splitter.setSizes([155, 375, 245])
+        layout.addWidget(splitter, 1)
+
+    def _build_palette_panel(self) -> QtWidgets.QWidget:
+        panel = QtWidgets.QWidget()
+        pal_layout = QtWidgets.QVBoxLayout(panel)
+        pal_layout.setContentsMargins(4, 4, 4, 4)
         pal_layout.setSpacing(4)
 
         self.lbl_pal_hint = QtWidgets.QLabel("Click any swatch to edit ARGB.")
@@ -281,12 +330,163 @@ class SpriteEditorTab(QtWidgets.QWidget):
         self.swatches.color_clicked.connect(self._on_swatch_clicked)
         pal_scroll.setWidget(self.swatches)
         pal_layout.addWidget(pal_scroll, 1)
+        return panel
 
-        splitter.addWidget(pal_box)
-        splitter.setSizes([165, 395, 215])
-        layout.addWidget(splitter, 1)
+    def _build_structure_panel(self) -> QtWidgets.QWidget:
+        self.struct_stack = QtWidgets.QStackedWidget()
+
+        # Page 0: Frame-Modules Editor (View == "Frames")
+        fmod_page = QtWidgets.QWidget()
+        fl = QtWidgets.QVBoxLayout(fmod_page)
+        fl.setContentsMargins(4, 4, 4, 4)
+        fl.setSpacing(4)
+
+        self.lbl_fmod_header = QtWidgets.QLabel("Frame Modules (Z-order):")
+        fl.addWidget(self.lbl_fmod_header)
+
+        self.fmod_list = QtWidgets.QListWidget()
+        self.fmod_list.currentRowChanged.connect(self._on_fmod_row_selected)
+        fl.addWidget(self.fmod_list, 1)
+
+        f_btns = QtWidgets.QHBoxLayout()
+        f_btns.setSpacing(2)
+        self.btn_fmod_add = QtWidgets.QPushButton("+")
+        self.btn_fmod_add.setToolTip("Add frame-module")
+        self.btn_fmod_add.clicked.connect(self._on_fmod_add)
+        self.btn_fmod_del = QtWidgets.QPushButton("-")
+        self.btn_fmod_del.setToolTip("Remove selected frame-module")
+        self.btn_fmod_del.clicked.connect(self._on_fmod_del)
+        self.btn_fmod_up = QtWidgets.QPushButton("Up")
+        self.btn_fmod_up.clicked.connect(lambda: self._on_fmod_move(-1))
+        self.btn_fmod_dn = QtWidgets.QPushButton("Dn")
+        self.btn_fmod_dn.clicked.connect(lambda: self._on_fmod_move(1))
+        for btn in (self.btn_fmod_add, self.btn_fmod_del, self.btn_fmod_up, self.btn_fmod_dn):
+            f_btns.addWidget(btn)
+        fl.addLayout(f_btns)
+
+        fform = QtWidgets.QFormLayout()
+        fform.setContentsMargins(0, 2, 0, 0)
+        fform.setSpacing(4)
+
+        self.spin_fmod_target = QtWidgets.QSpinBox()
+        self.spin_fmod_target.setRange(0, 1023)
+        self.spin_fmod_target.valueChanged.connect(self._on_fmod_field_changed)
+        fform.addRow("Mod/Frm ID:", self.spin_fmod_target)
+
+        self.chk_fmod_sub = QtWidgets.QCheckBox("Sub-Frame (0x10)")
+        self.chk_fmod_sub.toggled.connect(self._on_fmod_field_changed)
+        fform.addRow("", self.chk_fmod_sub)
+
+        f_off_row = QtWidgets.QHBoxLayout()
+        f_off_row.setSpacing(4)
+        self.spin_fmod_ox = QtWidgets.QSpinBox()
+        self.spin_fmod_ox.setRange(-128, 127)
+        self.spin_fmod_ox.valueChanged.connect(self._on_fmod_field_changed)
+        self.spin_fmod_oy = QtWidgets.QSpinBox()
+        self.spin_fmod_oy.setRange(-128, 127)
+        self.spin_fmod_oy.valueChanged.connect(self._on_fmod_field_changed)
+        f_off_row.addWidget(QtWidgets.QLabel("X:"))
+        f_off_row.addWidget(self.spin_fmod_ox)
+        f_off_row.addWidget(QtWidgets.QLabel("Y:"))
+        f_off_row.addWidget(self.spin_fmod_oy)
+        fform.addRow("Offset:", f_off_row)
+
+        self.combo_fmod_tr = QtWidgets.QComboBox()
+        for code, desc in TRANSFORM_LABELS:
+            self.combo_fmod_tr.addItem(desc, code)
+        self.combo_fmod_tr.currentIndexChanged.connect(self._on_fmod_field_changed)
+        fform.addRow("Transform:", self.combo_fmod_tr)
+
+        fl.addLayout(fform)
+        self.struct_stack.addWidget(fmod_page)
+
+        # Page 1: Anim-Frames Editor (View == "Animations")
+        af_page = QtWidgets.QWidget()
+        al = QtWidgets.QVBoxLayout(af_page)
+        al.setContentsMargins(4, 4, 4, 4)
+        al.setSpacing(4)
+
+        self.lbl_aframe_header = QtWidgets.QLabel("Anim Frames (1 tick = 50ms):")
+        al.addWidget(self.lbl_aframe_header)
+
+        self.aframe_list = QtWidgets.QListWidget()
+        self.aframe_list.currentRowChanged.connect(self._on_aframe_row_selected)
+        al.addWidget(self.aframe_list, 1)
+
+        a_btns = QtWidgets.QHBoxLayout()
+        a_btns.setSpacing(2)
+        self.btn_af_add = QtWidgets.QPushButton("+")
+        self.btn_af_add.setToolTip("Add animation frame")
+        self.btn_af_add.clicked.connect(self._on_aframe_add)
+        self.btn_af_del = QtWidgets.QPushButton("-")
+        self.btn_af_del.setToolTip("Remove selected animation frame")
+        self.btn_af_del.clicked.connect(self._on_aframe_del)
+        self.btn_af_up = QtWidgets.QPushButton("Up")
+        self.btn_af_up.clicked.connect(lambda: self._on_aframe_move(-1))
+        self.btn_af_dn = QtWidgets.QPushButton("Dn")
+        self.btn_af_dn.clicked.connect(lambda: self._on_aframe_move(1))
+        for btn in (self.btn_af_add, self.btn_af_del, self.btn_af_up, self.btn_af_dn):
+            a_btns.addWidget(btn)
+        al.addLayout(a_btns)
+
+        aform = QtWidgets.QFormLayout()
+        aform.setContentsMargins(0, 2, 0, 0)
+        aform.setSpacing(4)
+
+        self.spin_af_frame = QtWidgets.QSpinBox()
+        self.spin_af_frame.setRange(0, 1023)
+        self.spin_af_frame.valueChanged.connect(self._on_aframe_field_changed)
+        aform.addRow("Frame ID:", self.spin_af_frame)
+
+        self.spin_af_dur = QtWidgets.QSpinBox()
+        self.spin_af_dur.setRange(0, 255)
+        self.spin_af_dur.valueChanged.connect(self._on_aframe_field_changed)
+        aform.addRow("Duration:", self.spin_af_dur)
+
+        a_off_row = QtWidgets.QHBoxLayout()
+        a_off_row.setSpacing(4)
+        self.spin_af_ox = QtWidgets.QSpinBox()
+        self.spin_af_ox.setRange(-128, 127)
+        self.spin_af_ox.valueChanged.connect(self._on_aframe_field_changed)
+        self.spin_af_oy = QtWidgets.QSpinBox()
+        self.spin_af_oy.setRange(-128, 127)
+        self.spin_af_oy.valueChanged.connect(self._on_aframe_field_changed)
+        a_off_row.addWidget(QtWidgets.QLabel("X:"))
+        a_off_row.addWidget(self.spin_af_ox)
+        a_off_row.addWidget(QtWidgets.QLabel("Y:"))
+        a_off_row.addWidget(self.spin_af_oy)
+        aform.addRow("Offset:", a_off_row)
+
+        self.combo_af_tr = QtWidgets.QComboBox()
+        for code, desc in TRANSFORM_LABELS:
+            self.combo_af_tr.addItem(desc, code)
+        self.combo_af_tr.currentIndexChanged.connect(self._on_aframe_field_changed)
+        aform.addRow("Transform:", self.combo_af_tr)
+
+        al.addLayout(aform)
+        self.struct_stack.addWidget(af_page)
+
+        # Page 2: Module Metadata Info (View == "Modules")
+        mod_page = QtWidgets.QWidget()
+        ml = QtWidgets.QVBoxLayout(mod_page)
+        ml.setContentsMargins(6, 6, 6, 6)
+        self.lbl_mod_details = QtWidgets.QLabel("Select a module to view details.")
+        self.lbl_mod_details.setWordWrap(True)
+        self.lbl_mod_details.setAlignment(QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft)
+        ml.addWidget(self.lbl_mod_details, 1)
+        self.struct_stack.addWidget(mod_page)
+
+        return self.struct_stack
+
+    def preview_origin_toggled(self, checked: bool) -> None:
+        self.preview.set_show_origin(checked)
+
+    def hideEvent(self, event) -> None:
+        self._flush_pending_emit()
+        super().hideEvent(event)
 
     def load_archives(self, buffers: dict[str, list[bytes]]) -> None:
+        self._flush_pending_emit()
         self._stop_anim()
         self._archive_buffers = buffers
         self._sprite = None
@@ -306,9 +506,11 @@ class SpriteEditorTab(QtWidgets.QWidget):
             self.item_list.clear()
             self.preview.set_image(QtGui.QImage())
             self.swatches.set_colors([])
+            self._refresh_structure_inspector()
             self._update_action_states()
 
     def _on_archive_changed(self, archive_name: str) -> None:
+        self._flush_pending_emit()
         self._stop_anim()
         self._current_archive = archive_name
         entries = self._archive_buffers.get(archive_name, [])
@@ -334,6 +536,7 @@ class SpriteEditorTab(QtWidgets.QWidget):
             self.preview.set_image(QtGui.QImage())
             self.swatches.set_colors([])
             self.lbl_info.setText(f"No BSprite entries detected in '{archive_name}'.")
+            self._refresh_structure_inspector()
             self._update_action_states()
 
     def _update_info_label(self) -> None:
@@ -343,7 +546,7 @@ class SpriteEditorTab(QtWidgets.QWidget):
             prefix = f"{self._current_archive}[{self._current_entry:02d}] + alpha[{self._alpha_entry:02d}]"
         else:
             prefix = f"{self._current_archive}[{self._current_entry:02d}]"
-        self.lbl_info.setText(f"{prefix} — {self._sprite.format_summary()}")
+        self.lbl_info.setText(f"{prefix} - {self._sprite.format_summary()}")
 
     def _update_action_states(self) -> None:
         mode = self.view_combo.currentText()
@@ -370,6 +573,7 @@ class SpriteEditorTab(QtWidgets.QWidget):
             self._sprite.set_alpha_view_mode("rgb_only")
 
     def _on_entry_changed(self, _: int) -> None:
+        self._flush_pending_emit()
         self._stop_anim()
         if self.entry_combo.count() == 0:
             return
@@ -433,8 +637,8 @@ class SpriteEditorTab(QtWidgets.QWidget):
         mode = self.view_combo.currentText()
         if self._sprite is not None:
             if mode == "Frames":
-                for i in range(len(self._sprite.frame_fmod_count)):
-                    self.item_list.addItem(f"Frame #{i:03d}")
+                for i, cnt in enumerate(self._sprite.frame_fmod_count):
+                    self.item_list.addItem(f"Frame #{i:03d} ({cnt})")
             elif mode == "Animations":
                 for i, cnt in enumerate(self._sprite.anim_aframe_count):
                     self.item_list.addItem(f"Anim #{i:02d} ({cnt}f)")
@@ -448,30 +652,343 @@ class SpriteEditorTab(QtWidgets.QWidget):
 
         if self.item_list.count() > 0:
             self.item_list.setCurrentRow(0)
+            self._on_item_selected(0)
         else:
             self.preview.set_image(QtGui.QImage())
+            self._refresh_structure_inspector()
 
     def _on_item_selected(self, _: int) -> None:
         self._anim_step = 0
         self._anim_tick = 0
+        self._refresh_structure_inspector()
         self._render_current_selection()
 
-    def _current_rendered_image(self) -> QtGui.QImage:
+    def _current_rendered_image_and_origin(self) -> tuple[QtGui.QImage, tuple[int, int] | None]:
         row = self.item_list.currentRow()
         if self._sprite is None or row < 0:
-            return QtGui.QImage()
+            return QtGui.QImage(), None
 
         pal_idx = self._current_palette_idx()
         mode = self.view_combo.currentText()
         if mode == "Frames":
-            return self._sprite.render_frame(row, pal_idx, preserve_origin=False)
+            img, ox, oy = self._sprite.render_frame_with_origin(row, pal_idx)
+            return img, (ox, oy)
         if mode == "Animations":
-            return self._sprite.render_anim_frame(row, self._anim_step, pal_idx)
-        return self._sprite.get_module_image(row, pal_idx)
+            img, ox, oy = self._sprite.render_anim_frame_with_origin(row, self._anim_step, pal_idx)
+            return img, (ox, oy)
+        return self._sprite.get_module_image(row, pal_idx), None
 
     def _render_current_selection(self) -> None:
-        self.preview.set_image(self._current_rendered_image())
+        img, origin = self._current_rendered_image_and_origin()
+        self.preview.set_image(img, origin)
 
+    # -------------------------------------------------------------------------
+    # Frame / Animation Structure Editor
+    # -------------------------------------------------------------------------
+    def _set_fmod_form_enabled(self, enabled: bool) -> None:
+        for w in (
+            self.spin_fmod_target,
+            self.chk_fmod_sub,
+            self.spin_fmod_ox,
+            self.spin_fmod_oy,
+            self.combo_fmod_tr,
+            self.btn_fmod_del,
+            self.btn_fmod_up,
+            self.btn_fmod_dn,
+        ):
+            w.setEnabled(enabled)
+
+    def _set_aframe_form_enabled(self, enabled: bool) -> None:
+        for w in (
+            self.spin_af_frame,
+            self.spin_af_dur,
+            self.spin_af_ox,
+            self.spin_af_oy,
+            self.combo_af_tr,
+            self.btn_af_del,
+            self.btn_af_up,
+            self.btn_af_dn,
+        ):
+            w.setEnabled(enabled)
+
+    def _format_fmod_label(self, local_idx: int, entry: dict[str, int | bool]) -> str:
+        kind = "Frm" if entry["is_subframe"] else "Mod"
+        tr = int(entry["transform"])
+        tr_tag = f" T:{tr}" if tr else ""
+        return f"[{local_idx}] {kind} #{entry['target']} ({entry['ox']},{entry['oy']}){tr_tag}"
+
+    def _format_aframe_label(self, local_idx: int, entry: dict[str, int]) -> str:
+        tr = entry["transform"]
+        tr_tag = f" T:{tr}" if tr else ""
+        return f"[{local_idx}] F#{entry['frame_id']:03d} d={entry['dur']} ({entry['ox']},{entry['oy']}){tr_tag}"
+
+    def _refresh_structure_inspector(self, select_subrow: int = 0) -> None:
+        mode = self.view_combo.currentText()
+        row = self.item_list.currentRow()
+
+        if mode == "Frames":
+            self.struct_stack.setCurrentIndex(0)
+            self.fmod_list.blockSignals(True)
+            self.fmod_list.clear()
+
+            has_frame = self._sprite is not None and 0 <= row < len(self._sprite.frame_fmod_count)
+            self.btn_fmod_add.setEnabled(has_frame)
+            if has_frame:
+                entries = self._sprite.get_frame_entries(row)
+                self.lbl_fmod_header.setText(f"Frame #{row:03d} Modules ({len(entries)}):")
+                for i, ent in enumerate(entries):
+                    self.fmod_list.addItem(self._format_fmod_label(i, ent))
+                if entries:
+                    target_r = max(0, min(select_subrow, len(entries) - 1))
+                    self.fmod_list.setCurrentRow(target_r)
+            else:
+                self.lbl_fmod_header.setText("Frame Modules:")
+
+            self.fmod_list.blockSignals(False)
+            self._on_fmod_row_selected(self.fmod_list.currentRow())
+
+        elif mode == "Animations":
+            self.struct_stack.setCurrentIndex(1)
+            self.aframe_list.blockSignals(True)
+            self.aframe_list.clear()
+
+            has_anim = self._sprite is not None and 0 <= row < len(self._sprite.anim_aframe_count)
+            self.btn_af_add.setEnabled(has_anim)
+            if has_anim:
+                entries = self._sprite.get_anim_entries(row)
+                self.lbl_aframe_header.setText(f"Anim #{row:02d} Frames ({len(entries)}):")
+                for i, ent in enumerate(entries):
+                    self.aframe_list.addItem(self._format_aframe_label(i, ent))
+                if entries:
+                    target_r = max(0, min(select_subrow, len(entries) - 1))
+                    self.aframe_list.setCurrentRow(target_r)
+            else:
+                self.lbl_aframe_header.setText("Anim Frames:")
+
+            self.aframe_list.blockSignals(False)
+            self._load_aframe_form_for_row(self.aframe_list.currentRow())
+
+        else:
+            self.struct_stack.setCurrentIndex(2)
+            if self._sprite is None or not (0 <= row < self._sprite.num_modules):
+                self.lbl_mod_details.setText("Select a module to view details.")
+                return
+            w, h = self._sprite.mod_w[row], self._sprite.mod_h[row]
+            lines = [
+                f"Module #{row:03d}",
+                f"Size: {w} x {h} px ({w * h} pixels)",
+            ]
+            if self._sprite.version == 1 and row < len(self._sprite.mod_x):
+                lines.append(f"Atlas Pos: ({self._sprite.mod_x[row]}, {self._sprite.mod_y[row]})")
+            if row < len(self._sprite.module_chunks):
+                lines.append(f"Encoded Chunk: {len(self._sprite.module_chunks[row])} bytes")
+            if self._sprite.alpha_map is not None:
+                s_off, e_off = self._sprite.get_module_alpha_slice(row)
+                lines.append(f"Alpha Slice: [{s_off}..{e_off}) ({e_off - s_off} bytes)")
+            lines.append("\nUse 'Mod PNG...' or 'Imp Alpha...' in the toolbar to replace module pixels.")
+            self.lbl_mod_details.setText("\n".join(lines))
+
+    def _on_fmod_row_selected(self, local_idx: int) -> None:
+        frame_idx = self.item_list.currentRow()
+        if self._sprite is None or not (0 <= frame_idx < len(self._sprite.frame_fmod_count)):
+            self._set_fmod_form_enabled(False)
+            return
+
+        entries = self._sprite.get_frame_entries(frame_idx)
+        if not (0 <= local_idx < len(entries)):
+            self._set_fmod_form_enabled(False)
+            return
+
+        ent = entries[local_idx]
+        self._set_fmod_form_enabled(True)
+        for w in (self.spin_fmod_target, self.chk_fmod_sub, self.spin_fmod_ox, self.spin_fmod_oy, self.combo_fmod_tr):
+            w.blockSignals(True)
+        self.spin_fmod_target.setValue(int(ent["target"]))
+        self.chk_fmod_sub.setChecked(bool(ent["is_subframe"]))
+        self.spin_fmod_ox.setValue(int(ent["ox"]))
+        self.spin_fmod_oy.setValue(int(ent["oy"]))
+        tr_idx = self.combo_fmod_tr.findData(int(ent["transform"]))
+        self.combo_fmod_tr.setCurrentIndex(max(0, tr_idx))
+        for w in (self.spin_fmod_target, self.chk_fmod_sub, self.spin_fmod_ox, self.spin_fmod_oy, self.combo_fmod_tr):
+            w.blockSignals(False)
+
+    def _on_fmod_field_changed(self, *_: object) -> None:
+        frame_idx = self.item_list.currentRow()
+        local_idx = self.fmod_list.currentRow()
+        if self._sprite is None or frame_idx < 0 or local_idx < 0:
+            return
+
+        self._sprite.update_frame_entry(
+            frame_idx=frame_idx,
+            local_idx=local_idx,
+            target=self.spin_fmod_target.value(),
+            ox=self.spin_fmod_ox.value(),
+            oy=self.spin_fmod_oy.value(),
+            transform=int(self.combo_fmod_tr.currentData()),
+            is_subframe=self.chk_fmod_sub.isChecked(),
+        )
+        entries = self._sprite.get_frame_entries(frame_idx)
+        item = self.fmod_list.item(local_idx)
+        if item is not None and local_idx < len(entries):
+            item.setText(self._format_fmod_label(local_idx, entries[local_idx]))
+
+        self._render_current_selection()
+        self._commit_changes(
+            f"Updated {self._current_archive}[{self._current_entry:02d}] frame #{frame_idx} fmod[{local_idx}]",
+            save_sprite=True,
+            debounce=True,
+        )
+
+    def _on_fmod_add(self) -> None:
+        frame_idx = self.item_list.currentRow()
+        if self._sprite is None or frame_idx < 0:
+            return
+        try:
+            new_local = self._sprite.add_frame_entry(frame_idx, target=0, ox=0, oy=0, transform=0, is_subframe=False)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Add Frame-Module", str(exc))
+            return
+
+        cnt = self._sprite.frame_fmod_count[frame_idx]
+        self.item_list.item(frame_idx).setText(f"Frame #{frame_idx:03d} ({cnt})")
+        self._refresh_structure_inspector(select_subrow=new_local)
+        self._render_current_selection()
+        self._commit_changes(f"Added fmod to {self._current_archive}[{self._current_entry:02d}] frame #{frame_idx}")
+
+    def _on_fmod_del(self) -> None:
+        frame_idx = self.item_list.currentRow()
+        local_idx = self.fmod_list.currentRow()
+        if self._sprite is None or frame_idx < 0 or local_idx < 0:
+            return
+
+        self._sprite.remove_frame_entry(frame_idx, local_idx)
+        cnt = self._sprite.frame_fmod_count[frame_idx]
+        self.item_list.item(frame_idx).setText(f"Frame #{frame_idx:03d} ({cnt})")
+        self._refresh_structure_inspector(select_subrow=max(0, local_idx - 1))
+        self._render_current_selection()
+        self._commit_changes(f"Removed fmod from {self._current_archive}[{self._current_entry:02d}] frame #{frame_idx}")
+
+    def _on_fmod_move(self, delta: int) -> None:
+        frame_idx = self.item_list.currentRow()
+        local_idx = self.fmod_list.currentRow()
+        if self._sprite is None or frame_idx < 0 or local_idx < 0:
+            return
+        new_local = self._sprite.move_frame_entry(frame_idx, local_idx, delta)
+        if new_local == local_idx:
+            return
+        self._refresh_structure_inspector(select_subrow=new_local)
+        self._render_current_selection()
+        self._commit_changes(f"Reordered fmod in {self._current_archive}[{self._current_entry:02d}] frame #{frame_idx}")
+
+    def _load_aframe_form_for_row(self, local_idx: int) -> None:
+        anim_idx = self.item_list.currentRow()
+        if self._sprite is None or not (0 <= anim_idx < len(self._sprite.anim_aframe_count)):
+            self._set_aframe_form_enabled(False)
+            return
+
+        entries = self._sprite.get_anim_entries(anim_idx)
+        if not (0 <= local_idx < len(entries)):
+            self._set_aframe_form_enabled(False)
+            return
+
+        ent = entries[local_idx]
+        self._set_aframe_form_enabled(True)
+        for w in (self.spin_af_frame, self.spin_af_dur, self.spin_af_ox, self.spin_af_oy, self.combo_af_tr):
+            w.blockSignals(True)
+        self.spin_af_frame.setValue(ent["frame_id"])
+        self.spin_af_dur.setValue(ent["dur"])
+        self.spin_af_ox.setValue(ent["ox"])
+        self.spin_af_oy.setValue(ent["oy"])
+        tr_idx = self.combo_af_tr.findData(ent["transform"])
+        self.combo_af_tr.setCurrentIndex(max(0, tr_idx))
+        for w in (self.spin_af_frame, self.spin_af_dur, self.spin_af_ox, self.spin_af_oy, self.combo_af_tr):
+            w.blockSignals(False)
+
+    def _on_aframe_row_selected(self, local_idx: int) -> None:
+        self._stop_anim()
+        if local_idx >= 0:
+            self._anim_step = local_idx
+            self._anim_tick = 0
+        self._load_aframe_form_for_row(local_idx)
+        self._render_current_selection()
+
+    def _on_aframe_field_changed(self, *_: object) -> None:
+        anim_idx = self.item_list.currentRow()
+        local_idx = self.aframe_list.currentRow()
+        if self._sprite is None or anim_idx < 0 or local_idx < 0:
+            return
+
+        self._sprite.update_anim_entry(
+            anim_idx=anim_idx,
+            local_idx=local_idx,
+            frame_id=self.spin_af_frame.value(),
+            dur=self.spin_af_dur.value(),
+            ox=self.spin_af_ox.value(),
+            oy=self.spin_af_oy.value(),
+            transform=int(self.combo_af_tr.currentData()),
+        )
+        entries = self._sprite.get_anim_entries(anim_idx)
+        item = self.aframe_list.item(local_idx)
+        if item is not None and local_idx < len(entries):
+            item.setText(self._format_aframe_label(local_idx, entries[local_idx]))
+
+        self._anim_step = local_idx
+        self._render_current_selection()
+        self._commit_changes(
+            f"Updated {self._current_archive}[{self._current_entry:02d}] anim #{anim_idx} step[{local_idx}]",
+            save_sprite=True,
+            debounce=True,
+        )
+
+    def _on_aframe_add(self) -> None:
+        anim_idx = self.item_list.currentRow()
+        if self._sprite is None or anim_idx < 0:
+            return
+        self._stop_anim()
+        try:
+            new_local = self._sprite.add_anim_entry(anim_idx, frame_id=0, dur=2, ox=0, oy=0, transform=0)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Add Anim-Frame", str(exc))
+            return
+
+        cnt = self._sprite.anim_aframe_count[anim_idx]
+        self.item_list.item(anim_idx).setText(f"Anim #{anim_idx:02d} ({cnt}f)")
+        self._anim_step = new_local
+        self._refresh_structure_inspector(select_subrow=new_local)
+        self._render_current_selection()
+        self._commit_changes(f"Added step to {self._current_archive}[{self._current_entry:02d}] anim #{anim_idx}")
+
+    def _on_aframe_del(self) -> None:
+        anim_idx = self.item_list.currentRow()
+        local_idx = self.aframe_list.currentRow()
+        if self._sprite is None or anim_idx < 0 or local_idx < 0:
+            return
+        self._stop_anim()
+        self._sprite.remove_anim_entry(anim_idx, local_idx)
+        cnt = self._sprite.anim_aframe_count[anim_idx]
+        self.item_list.item(anim_idx).setText(f"Anim #{anim_idx:02d} ({cnt}f)")
+        self._anim_step = max(0, min(local_idx, cnt - 1)) if cnt > 0 else 0
+        self._refresh_structure_inspector(select_subrow=self._anim_step)
+        self._render_current_selection()
+        self._commit_changes(f"Removed step from {self._current_archive}[{self._current_entry:02d}] anim #{anim_idx}")
+
+    def _on_aframe_move(self, delta: int) -> None:
+        anim_idx = self.item_list.currentRow()
+        local_idx = self.aframe_list.currentRow()
+        if self._sprite is None or anim_idx < 0 or local_idx < 0:
+            return
+        self._stop_anim()
+        new_local = self._sprite.move_anim_entry(anim_idx, local_idx, delta)
+        if new_local == local_idx:
+            return
+        self._anim_step = new_local
+        self._refresh_structure_inspector(select_subrow=new_local)
+        self._render_current_selection()
+        self._commit_changes(f"Reordered steps in {self._current_archive}[{self._current_entry:02d}] anim #{anim_idx}")
+
+    # -------------------------------------------------------------------------
+    # Animation Playback
+    # -------------------------------------------------------------------------
     def _stop_anim(self) -> None:
         self._timer.stop()
         self.btn_play.setText("Play")
@@ -492,14 +1009,42 @@ class SpriteEditorTab(QtWidgets.QWidget):
         if count <= 1:
             return
         start = self._sprite.anim_aframe_start[row]
+        if self._anim_step >= count:
+            self._anim_step = 0
         dur = max(1, self._sprite.aframe_dur[start + self._anim_step])
         self._anim_tick += 1
         if self._anim_tick >= dur:
             self._anim_tick = 0
             self._anim_step = (self._anim_step + 1) % count
+            self.aframe_list.blockSignals(True)
+            self.aframe_list.setCurrentRow(self._anim_step)
+            self.aframe_list.blockSignals(False)
+            self._load_aframe_form_for_row(self._anim_step)
             self._render_current_selection()
 
-    def _commit_changes(self, reason: str, save_sprite: bool = True, save_alpha: bool = False) -> None:
+    # -------------------------------------------------------------------------
+    # Persistence & Palette / Module / Export Actions
+    # -------------------------------------------------------------------------
+    def _flush_pending_emit(self) -> None:
+        self._debounce_timer.stop()
+        if self._pending_emit_reason is None or not self._current_archive or self._current_entry < 0:
+            self._pending_emit_reason = None
+            return
+        reason = self._pending_emit_reason
+        self._pending_emit_reason = None
+        entries = self._archive_buffers.get(self._current_archive)
+        if entries and self._current_entry < len(entries):
+            payload = entries[self._current_entry]
+            self.sprite_modified.emit(self._current_archive, self._current_entry, payload)
+            self.status_message.emit(f"{reason} (sprite={len(payload)}B).")
+
+    def _commit_changes(
+        self,
+        reason: str,
+        save_sprite: bool = True,
+        save_alpha: bool = False,
+        debounce: bool = False,
+    ) -> None:
         if self._sprite is None or not self._current_archive or self._current_entry < 0:
             return
 
@@ -524,6 +1069,13 @@ class SpriteEditorTab(QtWidgets.QWidget):
                     emit_bytes = new_alpha_bytes
                 notes.append(f"alpha={len(new_alpha_bytes)}B")
 
+        if debounce and save_sprite and not save_alpha:
+            self._pending_emit_reason = reason
+            self._debounce_timer.start()
+            return
+
+        self._debounce_timer.stop()
+        self._pending_emit_reason = None
         self.sprite_modified.emit(self._current_archive, emit_idx, emit_bytes)
         self.status_message.emit(f"{reason} ({', '.join(notes)}).")
 
@@ -640,7 +1192,7 @@ class SpriteEditorTab(QtWidgets.QWidget):
         self.status_message.emit(f"Exported alpha mask to '{out_path}'.")
 
     def action_export_current_png(self) -> None:
-        img = self._current_rendered_image()
+        img, _ = self._current_rendered_image_and_origin()
         if img.isNull():
             QtWidgets.QMessageBox.information(self, "Nothing to Export", "Select a non-empty frame or module first.")
             return

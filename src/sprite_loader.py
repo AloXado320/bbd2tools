@@ -615,6 +615,139 @@ class BSprite:
         self.module_chunks[mod_idx] = bytes(new_indices)
         self.clear_caches()
 
+    def find_transparent_index(self, palette_idx: int = 0) -> int:
+        """Return the first transparent palette index (alpha < 16), or 0 if none exists."""
+        if not self.palettes:
+            return 0
+        pal = self.palettes[max(0, min(palette_idx, len(self.palettes) - 1))]
+        for idx, argb in enumerate(pal):
+            if ((argb >> 24) & 0xFF) < 16:
+                return idx
+        return 0
+
+    def ensure_raw8_modules(self) -> None:
+        """Convert all indexed module chunks to Raw8 (22018) so pixels can be edited directly."""
+        if (self.flags & 0x1000000) == 0:
+            raise ValueError("Direct pixel editing is only supported for indexed (0x1000000) BSprite files.")
+        if self.data_format == 22018:
+            return
+        raw_chunks: list[bytes] = []
+        for idx in range(self.num_modules):
+            w_i, h_i = self.mod_w[idx], self.mod_h[idx]
+            if w_i > 0 and h_i > 0 and idx < len(self.module_chunks):
+                raw_chunks.append(bytes(self._decode_indices(self.module_chunks[idx], w_i * h_i)))
+            else:
+                raw_chunks.append(b"")
+        self.module_chunks = raw_chunks
+        self.data_format = 22018
+
+    def add_blank_module(self, width: int, height: int, fill_index: int = 0) -> int:
+        """Append a new Raw8 module to an indexed BSprite and return its module index."""
+        self.ensure_raw8_modules()
+        width = max(1, min(255, int(width)))
+        height = max(1, min(255, int(height)))
+        fill_byte = int(fill_index) & 0xFF
+
+        if self.version == 1:
+            self.mod_x.append(0)
+            self.mod_y.append(0)
+        self.mod_w.append(width)
+        self.mod_h.append(height)
+        self.module_chunks.append(bytes([fill_byte] * (width * height)))
+        self.num_modules += 1
+        self.clear_caches()
+        return self.num_modules - 1
+
+    def ensure_frame_count(self, min_frames: int) -> None:
+        """Pad frame_fmod_count with empty frames up to min_frames."""
+        if min_frames <= len(self.frame_fmod_count):
+            return
+        while len(self.frame_fmod_count) < min_frames:
+            self.frame_fmod_count.append(0)
+        self._rebuild_frame_starts()
+        self.clear_caches()
+
+    def _count_module_references(self, mod_idx: int) -> int:
+        refs = 0
+        for i in range(len(self.fmod_id)):
+            fm_flags = self.fmod_flags[i]
+            if (fm_flags & 0x10) != 0:
+                continue
+            target = self.fmod_id[i] | ((fm_flags & 0xC0) << 2)
+            if target == mod_idx:
+                refs += 1
+        return refs
+
+    def ensure_dedicated_tile_module(
+        self,
+        frame_idx: int,
+        palette_idx: int = 0,
+        tile_w: int = 10,
+        tile_h: int = 10,
+    ) -> int:
+        """Ensure frame_idx owns a dedicated untransformed tile_w x tile_h Raw8 module."""
+        self.ensure_raw8_modules()
+        self.ensure_frame_count(frame_idx + 1)
+
+        entries = self.get_frame_entries(frame_idx)
+        if len(entries) == 1:
+            ent = entries[0]
+            mod_id = int(ent["target"])
+            if (
+                not ent["is_subframe"]
+                and int(ent["ox"]) == 0
+                and int(ent["oy"]) == 0
+                and int(ent["transform"]) == 0
+                and 0 <= mod_id < self.num_modules
+                and self.mod_w[mod_id] == tile_w
+                and self.mod_h[mod_id] == tile_h
+                and self._count_module_references(mod_id) == 1
+            ):
+                return mod_id
+
+        # Snapshot existing visual into a fresh dedicated module so shared/flipped tiles stay intact
+        prev_img = self.render_frame(frame_idx, palette_idx, preserve_origin=True)
+        canvas = QImage(tile_w, tile_h, QImage.Format_ARGB32)
+        canvas.fill(0x00000000)
+        if not prev_img.isNull():
+            p = QPainter(canvas)
+            p.drawImage(0, 0, prev_img)
+            p.end()
+
+        new_mod = self.add_blank_module(tile_w, tile_h, fill_index=self.find_transparent_index(palette_idx))
+        self.replace_module_image(new_mod, canvas, palette_idx)
+
+        while self.frame_fmod_count[frame_idx] > 0:
+            self.remove_frame_entry(frame_idx, 0)
+        self.add_frame_entry(frame_idx, target=new_mod, ox=0, oy=0, transform=0, is_subframe=False)
+        return new_mod
+
+    def get_module_pixel_index(self, mod_idx: int, x: int, y: int) -> int:
+        if not (0 <= mod_idx < self.num_modules):
+            return 0
+        w, h = self.mod_w[mod_idx], self.mod_h[mod_idx]
+        if not (0 <= x < w and 0 <= y < h):
+            return 0
+        indices = self._decode_indices(self.module_chunks[mod_idx], w * h)
+        return indices[y * w + x]
+
+    def set_module_pixel_index(self, mod_idx: int, x: int, y: int, color_idx: int) -> bool:
+        self.ensure_raw8_modules()
+        if not (0 <= mod_idx < self.num_modules):
+            return False
+        w, h = self.mod_w[mod_idx], self.mod_h[mod_idx]
+        if not (0 <= x < w and 0 <= y < h):
+            return False
+        color_byte = max(0, min(self.colors_per_palette - 1, int(color_idx)))
+        buf = bytearray(self.module_chunks[mod_idx])
+        pos = y * w + x
+        if pos >= len(buf) or buf[pos] == color_byte:
+            return False
+        buf[pos] = color_byte
+        self.module_chunks[mod_idx] = bytes(buf)
+        self.clear_caches()
+        return True
+
     def to_bytes(self) -> bytes:
         out = bytearray()
         out.append(self.version & 0xFF)

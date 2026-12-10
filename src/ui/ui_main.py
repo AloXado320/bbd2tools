@@ -17,6 +17,7 @@ from src.ui.ui_rules import RulesEditorTab
 from src.ui.ui_sprite import SpriteEditorTab
 from src.ui.ui_string import StringEditorTab
 from src.ui.ui_subgrid import MovingSubgridTab
+from src.ui.ui_tileset import TilesetBlockEditorTab
 
 
 KNOWN_ARCHIVES = ("snd", "l", "s", "sm", "sb", "si", "d1")
@@ -103,10 +104,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.subgrid_tab.status_message.connect(self.statusBar().showMessage)
         self.tabs.addTab(self.subgrid_tab, "Sub-Grids")
 
+        self.blocks_tab = TilesetBlockEditorTab()
+        self.blocks_tab.tileset_modified.connect(self._on_tileset_modified)
+        self.blocks_tab.status_message.connect(self.statusBar().showMessage)
+        self.tabs.addTab(self.blocks_tab, "Blocks")
+
         self.rules_tab = RulesEditorTab()
         self.rules_tab.rules_modified.connect(self._on_rules_modified)
         self.rules_tab.status_message.connect(self.statusBar().showMessage)
-        self.tabs.addTab(self.rules_tab, "Rules (/l[1])")
+        self.tabs.addTab(self.rules_tab, "Rules")
 
         self.sprite_tab = SpriteEditorTab()
         self.sprite_tab.sprite_modified.connect(self._on_sprite_modified)
@@ -219,10 +225,26 @@ class MainWindow(QtWidgets.QMainWindow):
                 tileset_map=self.level_model.tileset_map,
             )
 
+    def _si_entries_ref(self) -> list[bytes] | None:
+        if self.jar_session is None:
+            return None
+        si_name = self.jar_session.resolve_name("si")
+        return self.archive_tab.archive_buffers.get(si_name) if si_name is not None else None
+
     def _reload_level_tabs(self) -> None:
         self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
         self.subgrid_tab.load_data(self.level_model, self.tileset_resolver)
+        self.blocks_tab.load_data(self.level_model, self.tileset_resolver, self._si_entries_ref())
         self._update_undo_redo_actions()
+
+    def _on_tileset_modified(self) -> None:
+        self.dirty = True
+        self._rebuild_tileset_resolver()
+        self._reload_level_tabs()
+        self.rules_tab.load_model(self.level_model)
+        self.sprite_tab.load_archives(self.archive_tab.archive_buffers)
+        if self.archive_tab.archive_combo.currentText().lstrip("/").lower() in ("si", "l"):
+            self.archive_tab._populate_table(self.archive_tab.archive_combo.currentText())
 
     def _on_sprite_modified(self, archive_name: str, _: int, __: bytes) -> None:
         self.dirty = True

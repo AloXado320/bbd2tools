@@ -10,6 +10,7 @@ from src.level_codec import LevelArchiveModel, decode_levels_bytes, encode_level
 from src.sprite_loader import BrickTilesetResolver
 from src.string_codec import decode_string_archive_bytes, encode_string_archive_bytes
 from src.ui.ui_archive import ArchiveManagerTab
+from src.ui.ui_images import RootImagesTab
 from src.ui.ui_level import LevelEditorTab
 from src.ui.ui_sprite import SpriteEditorTab
 from src.ui.ui_string import StringEditorTab
@@ -64,28 +65,33 @@ class MainWindow(QtWidgets.QMainWindow):
         self.level_tab = LevelEditorTab()
         self.level_tab.modified.connect(self._on_level_modified)
         self.level_tab.status_message.connect(self.statusBar().showMessage)
-        self.tabs.addTab(self.level_tab, "Level Editor (/l)")
+        self.tabs.addTab(self.level_tab, "Levels (/l)")
 
         self.subgrid_tab = MovingSubgridTab()
         self.subgrid_tab.subgrid_modified.connect(self._on_subgrid_modified)
         self.subgrid_tab.status_message.connect(self.statusBar().showMessage)
-        self.tabs.addTab(self.subgrid_tab, "Sub-Grids (/l[68+])")
+        self.tabs.addTab(self.subgrid_tab, "Sub-Grids & Modes")
 
         self.sprite_tab = SpriteEditorTab()
         self.sprite_tab.sprite_modified.connect(self._on_sprite_modified)
         self.sprite_tab.status_message.connect(self.statusBar().showMessage)
-        self.tabs.addTab(self.sprite_tab, "Sprite Editor")
+        self.tabs.addTab(self.sprite_tab, "Sprites")
+
+        self.images_tab = RootImagesTab()
+        self.images_tab.image_modified.connect(self._on_root_image_modified)
+        self.images_tab.status_message.connect(self.statusBar().showMessage)
+        self.tabs.addTab(self.images_tab, "Images (PNG)")
 
         self.string_tab = StringEditorTab()
         self.string_tab.modified.connect(self._mark_dirty)
         self.string_tab.status_message.connect(self.statusBar().showMessage)
-        self.tabs.addTab(self.string_tab, "String Editor (/s)")
+        self.tabs.addTab(self.string_tab, "Strings (/s)")
 
         self.archive_tab = ArchiveManagerTab()
         self.archive_tab.modified.connect(self._mark_dirty)
         self.archive_tab.archive_entry_replaced.connect(self._on_archive_entry_replaced)
         self.archive_tab.status_message.connect(self.statusBar().showMessage)
-        self.tabs.addTab(self.archive_tab, "Archive Manager")
+        self.tabs.addTab(self.archive_tab, "Archives")
 
         self.statusBar().showMessage("Ready. Use File -> Open JAR... to load a game JAR.")
 
@@ -99,6 +105,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_subgrid_modified(self) -> None:
         self.dirty = True
         self.level_tab.refresh_moving_overlays()
+
+    def _on_root_image_modified(self, jar_name: str) -> None:
+        self.dirty = True
+        if jar_name.lstrip("/").lower().startswith("bg0"):
+            self.level_tab.refresh_backgrounds()
 
     def _rebuild_tileset_resolver(self) -> None:
         self.tileset_resolver = None
@@ -167,6 +178,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     buffers[actual] = read_archive_bytes(session.read_file(actual))
             self.archive_tab.load_archives(buffers)
             self.sprite_tab.load_archives(buffers)
+            self.images_tab.load_jar(session)
 
             if session.resolve_name("l") is not None:
                 self.level_model = decode_levels_bytes(session.read_file("l"))

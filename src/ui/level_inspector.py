@@ -37,6 +37,12 @@ def format_event_summary(ev: dict[str, Any]) -> str:
     if ev_type == "raw_tail":
         n_bytes = len(str(ev.get("hex", ""))) // 2
         return f"[RAW_TAIL] {n_bytes} bytes"
+    if ev_type == "rush_config":
+        p = ev.get("params", [0] * 5)
+        return f"[RUSH_CFG] rows={p[0]} spd={p[1]}..{p[3]} (+{p[2]}/{p[4]})"
+    if ev_type == "speed_config":
+        p = ev.get("params", [0] * 4)
+        return f"[SPEED_CFG] base={p[0]} +{p[1]} max={p[2]}"
     return f"[{ev_type}]"
 
 

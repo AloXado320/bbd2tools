@@ -21,7 +21,14 @@ CAMPAIGN_START_INDEX = 2
 CAMPAIGN_LEVEL_COUNT = 64  # 8 worlds x 8 stages
 TILESET_MAP_INDEX = 67
 MOVING_SUBGRID_START = 68  # /l[68..86] referenced by opcode 22 (68 + params[3])
-MOVING_SUBGRID_END = 87    # Exclusive; /l[87] is Survival/Time Attack, /l[88..90] are Duel & Brick Rush
+MOVING_SUBGRID_END = 87    # Exclusive
+
+EXTRA_MODE_NAMES: dict[int, str] = {
+    87: "Survival / Time Attack / Speed",
+    88: "Duel - Outer Strips (6-row pairs)",
+    89: "Duel - Center Strips (3-row strips)",
+    90: "Brick Rush - Row Pool",
+}
 
 POWERUP_NAMES: dict[int, str] = {
     1: "Extra Life (+1UP)",
@@ -68,6 +75,7 @@ class LevelArchiveModel:
     levels: list[dict[str, Any]]
     tileset_map: dict[str, Any] | None
     moving_subgrids: dict[int, dict[str, Any]] = field(default_factory=dict)
+    extra_modes: dict[int, dict[str, Any]] = field(default_factory=dict)
     raw_entries: list[bytes] = field(default_factory=list)
 
 
@@ -243,6 +251,30 @@ def decode_event_stream(raw: bytes) -> list[dict[str, Any]]:
             })
             pos += 25
 
+        elif opcode == 32 and pos + 17 <= n:
+            # j.c(): Brick Rush / Boss 6 scroll parameters X[0..4]
+            header = list(raw[pos + 1 : pos + 7])
+            params = list(struct.unpack("<5H", raw[pos + 7 : pos + 17]))
+            events.append({
+                "type": "rush_config",
+                "opcode": 32,
+                "header": header,
+                "params": params,
+            })
+            pos += 17
+
+        elif opcode == 33 and pos + 15 <= n:
+            # j.b(): Speed mode parameters w[0..3]
+            header = list(raw[pos + 1 : pos + 7])
+            params = list(struct.unpack("<4H", raw[pos + 7 : pos + 15]))
+            events.append({
+                "type": "speed_config",
+                "opcode": 33,
+                "header": header,
+                "params": params,
+            })
+            pos += 15
+
         elif opcode == 8 and pos + 2 <= n:
             count = raw[pos + 1]
             byte_len = 2 + count * 2
@@ -317,6 +349,28 @@ def encode_event_stream(events: list[dict[str, Any]]) -> bytes:
             params = [int(p) & 0xFFFF for p in ev["params"]]
             out.extend(struct.pack("<9H", *params[:9]))
 
+        elif ev_type == "rush_config":
+            out.append(32)
+            header = [int(b) & 0xFF for b in ev.get("header", [0] * 6)]
+            while len(header) < 6:
+                header.append(0)
+            out.extend(bytes(header[:6]))
+            params = [int(p) & 0xFFFF for p in ev.get("params", [0] * 5)]
+            while len(params) < 5:
+                params.append(0)
+            out.extend(struct.pack("<5H", *params[:5]))
+
+        elif ev_type == "speed_config":
+            out.append(33)
+            header = [int(b) & 0xFF for b in ev.get("header", [0] * 6)]
+            while len(header) < 6:
+                header.append(0)
+            out.extend(bytes(header[:6]))
+            params = [int(p) & 0xFFFF for p in ev.get("params", [0] * 4)]
+            while len(params) < 4:
+                params.append(0)
+            out.extend(struct.pack("<4H", *params[:4]))
+
         elif ev_type == "waypoint_path":
             values = [int(v) for v in ev["values"]]
             out.append(8)
@@ -365,10 +419,14 @@ def decode_campaign_level(raw: bytes, level_index: int) -> dict[str, Any]:
     tail_pad: list[int] = []
     events: list[dict[str, Any]] = []
     if len(raw) > grids_end:
-        pad_end = min(len(raw), grids_end + 3)
-        tail_pad = list(raw[grids_end:pad_end])
-        if len(raw) > pad_end:
-            events = decode_event_stream(raw[pad_end:])
+        # Boss 6 (world 7 boss, level 55) is read via j.i() with opcode 32 immediately at grids_end
+        if raw[grids_end] in (32, 33):
+            events = decode_event_stream(raw[grids_end:])
+        else:
+            pad_end = min(len(raw), grids_end + 3)
+            tail_pad = list(raw[grids_end:pad_end])
+            if len(raw) > pad_end:
+                events = decode_event_stream(raw[pad_end:])
 
     return {
         "level_index": level_index,
@@ -403,10 +461,13 @@ def encode_campaign_level(level_data: dict[str, Any]) -> bytes:
         out.extend(encode_grid(mov_grid, width, height))
 
     event_bytes = encode_event_stream(events)
-    if tail_pad or event_bytes:
-        while len(tail_pad) < 3:
-            tail_pad.append(0)
+    if tail_pad:
         out.extend(bytes(tail_pad[:3]))
+        out.extend(event_bytes)
+    elif event_bytes:
+        # Direct mode-config streams (opcodes 32/33) have no 3-byte pad; regular streams use 3 pad bytes
+        if event_bytes[0] not in (32, 33):
+            out.extend(b"\x00\x00\x00")
         out.extend(event_bytes)
 
     return bytes(out)
@@ -449,6 +510,36 @@ def encode_moving_subgrid(data: dict[str, Any]) -> bytes:
     if events:
         out.extend(encode_event_stream(events))
     return bytes(out)
+
+
+def decode_extra_mode_entry(raw: bytes, entry_idx: int) -> dict[str, Any]:
+    """Decode an extra game mode grid (/l[87..90]: Survival, Duel, Brick Rush) per j.J()/j.K()/j.i()."""
+    if len(raw) < 4:
+        raise ValueError(f"Extra mode entry {entry_idx} too small ({len(raw)} bytes).")
+    width, height = raw[0], raw[1]
+    header_pad = [raw[2], raw[3]]
+    grid_end = 4 + width * height
+    if width <= 0 or height <= 0 or len(raw) < grid_end:
+        raise ValueError(
+            f"Extra mode entry {entry_idx} truncated: {width}x{height} requires {grid_end} bytes, got {len(raw)}."
+        )
+
+    grid = decode_grid(raw[4:grid_end], width, height)
+    events = decode_event_stream(raw[grid_end:]) if len(raw) > grid_end else []
+    return {
+        "archive_index": entry_idx,
+        "mode_name": EXTRA_MODE_NAMES.get(entry_idx, f"Extra Mode #{entry_idx}"),
+        "width": width,
+        "height": height,
+        "header_pad": header_pad,
+        "grid": grid,
+        "events": events,
+    }
+
+
+def encode_extra_mode_entry(data: dict[str, Any]) -> bytes:
+    """Encode an extra game mode JSON dictionary back to /l[87..90] binary."""
+    return encode_moving_subgrid(data)
 
 
 def decode_tileset_entry(raw: bytes) -> dict[str, Any]:
@@ -497,12 +588,21 @@ def decode_levels_bytes(raw_l_archive: bytes) -> LevelArchiveModel:
         except ValueError:
             continue
 
+    extra_modes: dict[int, dict[str, Any]] = {}
+    for entry_idx in sorted(EXTRA_MODE_NAMES.keys()):
+        if entry_idx < len(entries) and entries[entry_idx]:
+            try:
+                extra_modes[entry_idx] = decode_extra_mode_entry(entries[entry_idx], entry_idx)
+            except ValueError:
+                continue
+
     return LevelArchiveModel(
         brick_attributes=brick_attrs,
         brick_properties=brick_props,
         levels=levels,
         tileset_map=tileset_map,
         moving_subgrids=moving_subgrids,
+        extra_modes=extra_modes,
         raw_entries=list(entries),
     )
 
@@ -523,6 +623,10 @@ def encode_levels_bytes(model: LevelArchiveModel) -> bytes:
         entry_idx = MOVING_SUBGRID_START + sub_id
         if 0 <= entry_idx < len(payloads):
             payloads[entry_idx] = encode_moving_subgrid(sub_data)
+
+    for entry_idx, mode_data in model.extra_modes.items():
+        if 0 <= entry_idx < len(payloads):
+            payloads[entry_idx] = encode_extra_mode_entry(mode_data)
 
     return write_archive_bytes(payloads)
 
@@ -572,6 +676,12 @@ def decode_levels_archive(l_archive_path: str, output_dir: str) -> None:
                 json.dump(model.moving_subgrids[sub_id], f, indent=2)
             manifest_entries.append({"index": idx, "kind": "moving_subgrid", "file": filename})
 
+        elif idx in model.extra_modes:
+            filename = f"mode_l{idx:02d}.json"
+            with open(os.path.join(output_dir, filename), "w", encoding="utf-8") as f:
+                json.dump(model.extra_modes[idx], f, indent=2)
+            manifest_entries.append({"index": idx, "kind": "extra_mode", "file": filename})
+
         else:
             filename = f"extra_{idx:02d}.bin"
             with open(os.path.join(output_dir, filename), "wb") as f:
@@ -620,6 +730,8 @@ def encode_levels_archive(input_dir: str, output_l_archive: str) -> None:
             payloads.append(encode_tileset_entry(data))
         elif kind == "moving_subgrid":
             payloads.append(encode_moving_subgrid(data))
+        elif kind == "extra_mode":
+            payloads.append(encode_extra_mode_entry(data))
         else:
             raise ValueError(f"Unsupported entry kind '{kind}' in manifest.")
 

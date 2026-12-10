@@ -16,6 +16,8 @@ EVENT_TYPES = (
     "control_marker",
     "boss_spawn",
     "minigame_config",
+    "rush_config",
+    "speed_config",
     "raw_tail",
 )
 
@@ -72,11 +74,15 @@ def default_event_for_type(ev_type: str) -> dict[str, Any]:
             "unk2": 0,
             "params": [1500, 1000, 10, 0, 30, 30, 40, 4000, 2000],
         }
+    if ev_type == "rush_config":
+        return {"type": "rush_config", "opcode": 32, "header": [0] * 6, "params": [5, 800, 100, 3000, 10]}
+    if ev_type == "speed_config":
+        return {"type": "speed_config", "opcode": 33, "header": [0] * 6, "params": [1408, 64, 1024, 0]}
     return {"type": "raw_tail", "hex": ""}
 
 
 class EventEditorDialog(QtWidgets.QDialog):
-    """Modal editor dialog supporting all /l level event opcodes."""
+    """Modal editor dialog supporting all /l level and extra-mode event opcodes."""
 
     def __init__(
         self,
@@ -92,7 +98,6 @@ class EventEditorDialog(QtWidgets.QDialog):
         self._is_new = is_new
         self._max_subgrid_idx = max(0, max_subgrid_idx)
         self._event = copy.deepcopy(event_data) if event_data is not None else default_event_for_type("moving_group")
-        self._wp_extra_values: list[int] = []
 
         self._build_ui()
         self._load_event(self._event)
@@ -107,7 +112,6 @@ class EventEditorDialog(QtWidgets.QDialog):
         root = QtWidgets.QVBoxLayout(self)
         root.setSpacing(8)
 
-        # Top type selector
         top_row = QtWidgets.QHBoxLayout()
         top_row.addWidget(QtWidgets.QLabel("Event Type:"))
         self.type_combo = QtWidgets.QComboBox()
@@ -118,7 +122,6 @@ class EventEditorDialog(QtWidgets.QDialog):
         top_row.addWidget(self.type_combo, 1)
         root.addLayout(top_row)
 
-        # Stacked form pages
         self.stack = QtWidgets.QStackedWidget()
         self._page_index: dict[str, int] = {}
 
@@ -129,11 +132,12 @@ class EventEditorDialog(QtWidgets.QDialog):
         self._add_page("control_marker", self._build_control_marker_page())
         self._add_page("boss_spawn", self._build_boss_spawn_page())
         self._add_page("minigame_config", self._build_minigame_page())
+        self._add_page("rush_config", self._build_rush_config_page())
+        self._add_page("speed_config", self._build_speed_config_page())
         self._add_page("raw_tail", self._build_raw_tail_page())
 
         root.addWidget(self.stack, 1)
 
-        # Dialog buttons
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
         )
@@ -144,9 +148,6 @@ class EventEditorDialog(QtWidgets.QDialog):
     def _add_page(self, key: str, widget: QtWidgets.QWidget) -> None:
         self._page_index[key] = self.stack.addWidget(widget)
 
-    # -------------------------------------------------------------------------
-    # Page 1: powerup / star (opcodes 20 / 21)
-    # -------------------------------------------------------------------------
     def _build_item_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(page)
@@ -168,9 +169,6 @@ class EventEditorDialog(QtWidgets.QDialog):
         form.addRow("Aux (unk2):", self.item_unk2)
         return page
 
-    # -------------------------------------------------------------------------
-    # Page 2: moving_group (opcode 22)
-    # -------------------------------------------------------------------------
     def _build_moving_group_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(page)
@@ -219,9 +217,6 @@ class EventEditorDialog(QtWidgets.QDialog):
         form.addRow("Header Bytes:", unk_row)
         return page
 
-    # -------------------------------------------------------------------------
-    # Page 3: waypoint_path (opcode 8)
-    # -------------------------------------------------------------------------
     def _build_waypoint_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(page)
@@ -260,22 +255,15 @@ class EventEditorDialog(QtWidgets.QDialog):
         form.addRow("Extra / Raw Override:", self.wp_raw_override)
         return page
 
-    # -------------------------------------------------------------------------
-    # Page 4: control_marker (opcode 1)
-    # -------------------------------------------------------------------------
     def _build_control_marker_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(page)
-
         self.cm_arg0 = self._make_spin(0, 255)
         self.cm_arg1 = self._make_spin(0, 255)
         form.addRow("Byte 1 (arg0):", self.cm_arg0)
         form.addRow("Byte 2 (arg1):", self.cm_arg1)
         return page
 
-    # -------------------------------------------------------------------------
-    # Page 5: boss_spawn (opcode 30)
-    # -------------------------------------------------------------------------
     def _build_boss_spawn_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(page)
@@ -297,9 +285,6 @@ class EventEditorDialog(QtWidgets.QDialog):
         form.addRow("Mid Bytes [0..2]:", mid_row)
         return page
 
-    # -------------------------------------------------------------------------
-    # Page 6: minigame_config (opcode 31)
-    # -------------------------------------------------------------------------
     def _build_minigame_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(page)
@@ -336,9 +321,49 @@ class EventEditorDialog(QtWidgets.QDialog):
         form.addRow("Header Bytes:", unk_row)
         return page
 
-    # -------------------------------------------------------------------------
-    # Page 7: raw_tail
-    # -------------------------------------------------------------------------
+    def _build_rush_config_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(page)
+
+        labels = (
+            "Initial Rows (X[0]):",
+            "Base Scroll Speed (X[1]):",
+            "Ramp Increment (X[2]):",
+            "Max Scroll Speed (X[3]):",
+            "Ramp Divisor (X[4]):",
+        )
+        self.rc_params: list[QtWidgets.QSpinBox] = []
+        for lbl in labels:
+            sb = self._make_spin(0, 65535)
+            self.rc_params.append(sb)
+            form.addRow(lbl, sb)
+
+        self.rc_header = QtWidgets.QLineEdit()
+        self.rc_header.setPlaceholderText("6 hex bytes (e.g. 00 00 00 00 00 00)")
+        form.addRow("Header Bytes (6B):", self.rc_header)
+        return page
+
+    def _build_speed_config_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(page)
+
+        labels = (
+            "Base Ball Speed (w[0]):",
+            "Speed Step / Hit (w[1]):",
+            "Max Bonus Speed (w[2]):",
+            "Aux Param (w[3]):",
+        )
+        self.sc_params: list[QtWidgets.QSpinBox] = []
+        for lbl in labels:
+            sb = self._make_spin(0, 65535)
+            self.sc_params.append(sb)
+            form.addRow(lbl, sb)
+
+        self.sc_header = QtWidgets.QLineEdit()
+        self.sc_header.setPlaceholderText("6 hex bytes (e.g. 00 00 00 00 00 00)")
+        form.addRow("Header Bytes (6B):", self.sc_header)
+        return page
+
     def _build_raw_tail_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(page)
@@ -348,9 +373,6 @@ class EventEditorDialog(QtWidgets.QDialog):
         layout.addWidget(self.raw_hex_edit)
         return page
 
-    # -------------------------------------------------------------------------
-    # Load / Save Logic
-    # -------------------------------------------------------------------------
     def _on_type_changed(self, new_type: str) -> None:
         if self._is_new:
             self._event = default_event_for_type(new_type)
@@ -417,10 +439,7 @@ class EventEditorDialog(QtWidgets.QDialog):
                 self.wp_loop.addItem(f"{loop_val} - Custom", loop_val)
                 l_idx = self.wp_loop.count() - 1
             self.wp_loop.setCurrentIndex(l_idx)
-            if len(vals) != 12:
-                self.wp_raw_override.setText(", ".join(str(v) for v in vals))
-            else:
-                self.wp_raw_override.clear()
+            self.wp_raw_override.setText(", ".join(str(v) for v in vals) if len(vals) != 12 else "")
 
         elif ev_type == "control_marker":
             args = list(ev.get("args", [0, 0]))
@@ -451,8 +470,33 @@ class EventEditorDialog(QtWidgets.QDialog):
             self.mc_unk1.setValue(int(ev.get("unk1", 0)))
             self.mc_unk2.setValue(int(ev.get("unk2", 0)))
 
+        elif ev_type == "rush_config":
+            params = list(ev.get("params", [0] * 5))
+            while len(params) < 5:
+                params.append(0)
+            for i in range(5):
+                self.rc_params[i].setValue(int(params[i]))
+            hdr = [int(b) & 0xFF for b in ev.get("header", [0] * 6)]
+            self.rc_header.setText(" ".join(f"{b:02X}" for b in hdr[:6]))
+
+        elif ev_type == "speed_config":
+            params = list(ev.get("params", [0] * 4))
+            while len(params) < 4:
+                params.append(0)
+            for i in range(4):
+                self.sc_params[i].setValue(int(params[i]))
+            hdr = [int(b) & 0xFF for b in ev.get("header", [0] * 6)]
+            self.sc_header.setText(" ".join(f"{b:02X}" for b in hdr[:6]))
+
         elif ev_type == "raw_tail":
             self.raw_hex_edit.setPlainText(str(ev.get("hex", "")))
+
+    def _parse_hex_bytes(self, text: str, exact_len: int) -> list[int]:
+        cleaned = "".join(text.split())
+        raw = bytes.fromhex(cleaned) if cleaned else b""
+        if len(raw) != exact_len:
+            raise ValueError(f"Header must be exactly {exact_len} hex bytes (got {len(raw)}).")
+        return list(raw)
 
     def _on_accept(self) -> None:
         try:
@@ -530,11 +574,7 @@ class EventEditorDialog(QtWidgets.QDialog):
             return {"type": "waypoint_path", "opcode": 8, "values": values}
 
         if ev_type == "control_marker":
-            return {
-                "type": "control_marker",
-                "opcode": 1,
-                "args": [self.cm_arg0.value(), self.cm_arg1.value()],
-            }
+            return {"type": "control_marker", "opcode": 1, "args": [self.cm_arg0.value(), self.cm_arg1.value()]}
 
         if ev_type == "boss_spawn":
             return {
@@ -556,6 +596,22 @@ class EventEditorDialog(QtWidgets.QDialog):
                 "unk1": self.mc_unk1.value(),
                 "unk2": self.mc_unk2.value(),
                 "params": [sb.value() for sb in self.mc_params],
+            }
+
+        if ev_type == "rush_config":
+            return {
+                "type": "rush_config",
+                "opcode": 32,
+                "header": self._parse_hex_bytes(self.rc_header.text(), 6),
+                "params": [sb.value() for sb in self.rc_params],
+            }
+
+        if ev_type == "speed_config":
+            return {
+                "type": "speed_config",
+                "opcode": 33,
+                "header": self._parse_hex_bytes(self.sc_header.text(), 6),
+                "params": [sb.value() for sb in self.sc_params],
             }
 
         cleaned_hex = "".join(self.raw_hex_edit.toPlainText().split())

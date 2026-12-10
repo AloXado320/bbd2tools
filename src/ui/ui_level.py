@@ -291,6 +291,16 @@ class LevelEditorTab(QtWidgets.QWidget):
         self.canvas.moving_overlays = self._build_moving_group_overlays(lvl) if kind == "base" else []
         self.canvas.update()
 
+    def refresh_backgrounds(self) -> None:
+        """Clear cached world background PNGs and redraw the active level."""
+        self._world_bg_cache.clear()
+        lvl = self._current_level()
+        if lvl is None:
+            return
+        world_idx = int(lvl["world"]) - 1
+        self.canvas.bg_pixmap = self._get_world_bg_pixmap(world_idx)
+        self.canvas.update()
+
     def _refresh_canvas_events(self, select_row: int = -1) -> None:
         lvl = self._current_level()
         if lvl is None:

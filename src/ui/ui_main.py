@@ -11,6 +11,7 @@ from src.sprite_loader import BrickTilesetResolver
 from src.string_codec import decode_string_archive_bytes, encode_string_archive_bytes
 from src.ui.ui_archive import ArchiveManagerTab
 from src.ui.ui_level import LevelEditorTab
+from src.ui.ui_sprite import SpriteEditorTab
 from src.ui.ui_string import StringEditorTab
 
 
@@ -64,6 +65,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.level_tab.status_message.connect(self.statusBar().showMessage)
         self.tabs.addTab(self.level_tab, "Level Editor (/l)")
 
+        self.sprite_tab = SpriteEditorTab()
+        self.sprite_tab.sprite_modified.connect(self._on_sprite_modified)
+        self.sprite_tab.status_message.connect(self.statusBar().showMessage)
+        self.tabs.addTab(self.sprite_tab, "Sprite Editor")
+
         self.string_tab = StringEditorTab()
         self.string_tab.modified.connect(self._mark_dirty)
         self.string_tab.status_message.connect(self.statusBar().showMessage)
@@ -98,6 +104,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 tileset_map=self.level_model.tileset_map,
             )
 
+    def _on_sprite_modified(self, archive_name: str, _: int, __: bytes) -> None:
+        self.dirty = True
+        if self.archive_tab.archive_combo.currentText() == archive_name:
+            self.archive_tab._populate_table(archive_name)
+        if archive_name.lstrip("/") == "si" and self.level_model is not None:
+            self._rebuild_tileset_resolver()
+            self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
+
     def _on_archive_entry_replaced(self, archive_name: str, _: int) -> None:
         logical = archive_name.lstrip("/")
         payloads = self.archive_tab.archive_buffers.get(archive_name)
@@ -108,9 +122,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.level_model = decode_levels_bytes(write_archive_bytes(payloads))
             self._rebuild_tileset_resolver()
             self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
-        elif logical == "si" and self.level_model is not None:
-            self._rebuild_tileset_resolver()
-            self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
+        elif logical in ("si", "sm", "sb", "d1"):
+            self.sprite_tab.load_archives(self.archive_tab.archive_buffers)
+            if logical == "si" and self.level_model is not None:
+                self._rebuild_tileset_resolver()
+                self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
         elif logical == "s":
             strings, has_idx = decode_string_archive_bytes(write_archive_bytes(payloads))
             self.string_tab.load_strings(strings, has_idx)
@@ -132,6 +148,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 if actual is not None:
                     buffers[actual] = read_archive_bytes(session.read_file(actual))
             self.archive_tab.load_archives(buffers)
+            self.sprite_tab.load_archives(buffers)
 
             if session.resolve_name("l") is not None:
                 self.level_model = decode_levels_bytes(session.read_file("l"))

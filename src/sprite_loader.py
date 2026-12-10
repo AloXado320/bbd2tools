@@ -6,6 +6,7 @@ import os
 import struct
 import sys
 import traceback
+import zlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,10 +29,10 @@ if ROOT_DIR not in sys.path:
 from parser import read_archive_entries
 
 
-SI_BUMPER_ENTRY = 6         # j.a[67] -> /si[6]  (t == 13 rolling bumper spheres, e.g. 242)
-SI_BRICK_TILESET_ENTRY = 8  # j.a[69] -> /si[8]  (base brick tileset)
-SI_FALLING_BLOCK_ENTRY = 12 # j.a[73] -> /si[12] (t == 12 falling/crushing blocks)
-SI_SWITCH_ENTRY = 29        # j.a[90] -> /si[29] (b[0] == 19 switch bricks)
+SI_BUMPER_ENTRY = 6          # j.a[67] -> /si[6]  (t == 13 rolling bumper spheres)
+SI_BRICK_TILESET_ENTRY = 8   # j.a[69] -> /si[8]  (base brick tileset)
+SI_FALLING_BLOCK_ENTRY = 12  # j.a[73] -> /si[12] (t == 12 falling/crushing blocks)
+SI_SWITCH_ENTRY = 29         # j.a[90] -> /si[29] (b[0] == 19 switch bricks)
 
 
 @dataclass(frozen=True)
@@ -75,10 +76,23 @@ def _read_u32(buf: bytes, pos: int) -> tuple[int, int]:
     return struct.unpack_from("<I", buf, pos)[0], pos + 4
 
 
-class BSprite:
-    """Python decoder and renderer for Gameloft BSprite binary resources (d.java)."""
+def is_valid_bsprite(raw: bytes) -> bool:
+    """Return True if a raw archive entry parses cleanly as a Gameloft BSprite."""
+    if len(raw) < 16 or raw[0] not in (0, 1):
+        return False
+    try:
+        sp = BSprite(raw, strict=True)
+        return sp.num_modules > 0 and sp.num_palettes > 0 and (
+            (sp.flags & 0x1000000) != 0 or (sp.flags & 0x20000000) != 0
+        )
+    except Exception:
+        return False
 
-    def __init__(self, raw: bytes) -> None:
+
+class BSprite:
+    """Decoder, renderer, editor, and re-encoder for Gameloft BSprite binary resources (d.java)."""
+
+    def __init__(self, raw: bytes, strict: bool = False) -> None:
         self.version: int = 0
         self.num_modules: int = 0
         self.mod_x: list[int] = []
@@ -103,26 +117,38 @@ class BSprite:
         self.anim_aframe_count: list[int] = []
         self.anim_aframe_start: list[int] = []
 
+        self.pre_flags_bytes: bytes = b"\x00\x00"
         self.flags: int = 0
+        self.pal_format: int = 0
         self.num_palettes: int = 0
         self.colors_per_palette: int = 0
-        self.palettes: list[list[int]] = []
+        self.palettes: list[list[int]] = []  # ARGB32 ints for both indexed & PNG atlas modes
         self.data_format: int = 0
         self.rle_mask: int = 0
         self.rle_shift: int = 0
         self.module_chunks: list[bytes] = []
+
+        # PNG-atlas (0x20000000) preserved chunks
+        self.png_header_41: bytes = b""
+        self.png_trns_8: bytes = b""
+        self.png_idat_iend: bytes = b""
+        self.png_trns_lens: list[int] = []
         self.png_atlases: list[QImage] = []
+        self.trailing_bytes: bytes = b""
 
         self._module_cache: dict[tuple[int, int], QImage] = {}
         self._frame_cache: dict[tuple[int, int, int, bool], QImage] = {}
 
-        self._parse(raw)
+        self._parse(raw, strict=strict)
 
-    def _parse(self, buf: bytes) -> None:
+    def _parse(self, buf: bytes, strict: bool = False) -> None:
         pos = 0
         self.version = buf[pos]
         pos += 1
         self.num_modules, pos = _read_u16(buf, pos)
+
+        if strict and (self.version not in (0, 1) or self.num_modules > 4096):
+            raise ValueError("Invalid BSprite header.")
 
         if self.num_modules > 0:
             if self.version == 1:
@@ -179,13 +205,18 @@ class BSprite:
                 acc += cnt
 
         if self.num_modules <= 0 or pos + 6 > len(buf):
+            if strict:
+                raise ValueError("Truncated BSprite flags section.")
             return
 
+        self.pre_flags_bytes = buf[pos : pos + 2]
         pos += 2
         self.flags, pos = _read_u32(buf, pos)
 
         if (self.flags & 0x1000000) != 0:
-            pal_format, pos = _read_u16(buf, pos)
+            self.pal_format, pos = _read_u16(buf, pos)
+            if strict and self.pal_format not in (17476, 25861):
+                raise ValueError(f"Unsupported palette format: {self.pal_format}")
             self.num_palettes = buf[pos]
             pos += 1
             self.colors_per_palette = buf[pos]
@@ -197,13 +228,13 @@ class BSprite:
                 pal: list[int] = []
                 for _ in range(self.colors_per_palette):
                     c16, pos = _read_u16(buf, pos)
-                    if pal_format == 17476:  # ARGB4444
+                    if self.pal_format == 17476:  # ARGB4444
                         a = ((c16 >> 12) & 0xF) * 17
                         r = ((c16 >> 8) & 0xF) * 17
                         g = ((c16 >> 4) & 0xF) * 17
                         b = (c16 & 0xF) * 17
                         pal.append((a << 24) | (r << 16) | (g << 8) | b)
-                    elif pal_format == 25861:  # RGB565 with 0xF81F transparent key
+                    elif self.pal_format == 25861:  # RGB565 with 0xF81F transparent key
                         if c16 == 63519:
                             pal.append(0x00000000)
                         else:
@@ -228,6 +259,8 @@ class BSprite:
 
             for _ in range(self.num_modules):
                 chunk_len, pos = _read_u16(buf, pos)
+                if pos + chunk_len > len(buf):
+                    raise ValueError("Truncated BSprite module data.")
                 self.module_chunks.append(buf[pos : pos + chunk_len])
                 pos += chunk_len
 
@@ -240,29 +273,299 @@ class BSprite:
                 self.colors_per_palette = 256
             idat_iend_len, pos = _read_u16(buf, pos)
 
-            header_41 = buf[pos : pos + 41]
+            self.png_header_41 = buf[pos : pos + 41]
             pos += 41
-            trns_8 = buf[pos : pos + 8]
+            self.png_trns_8 = buf[pos : pos + 8]
             pos += 8
-            idat_iend = buf[pos : pos + idat_iend_len]
+            self.png_idat_iend = buf[pos : pos + idat_iend_len]
             pos += idat_iend_len
+
+            if strict and not self.png_header_41.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("Invalid PNG atlas header.")
 
             plte_data_len = self.colors_per_palette * 3 + 4
             for _ in range(self.num_palettes):
                 trns_len = buf[pos]
                 pos += 1
+                self.png_trns_lens.append(trns_len)
                 pal_block_len = plte_data_len + trns_len + 4
+                if pos + pal_block_len > len(buf):
+                    raise ValueError("Truncated PNG atlas palette block.")
                 pal_block = buf[pos : pos + pal_block_len]
                 pos += pal_block_len
 
                 plte_part = pal_block[:plte_data_len]
+                plte_rgb = plte_part[: self.colors_per_palette * 3]
                 trns_raw = pal_block[plte_data_len : plte_data_len + trns_len]
                 trns_crc = pal_block[plte_data_len + trns_len : pal_block_len]
                 padded_trns = trns_raw + (b"\xff" * max(0, self.colors_per_palette - trns_len))
 
-                png_bytes = header_41 + plte_part + trns_8 + padded_trns + trns_crc + idat_iend
+                pal: list[int] = []
+                for c_i in range(self.colors_per_palette):
+                    r = plte_rgb[c_i * 3]
+                    g = plte_rgb[c_i * 3 + 1]
+                    b = plte_rgb[c_i * 3 + 2]
+                    a = padded_trns[c_i]
+                    pal.append((a << 24) | (r << 16) | (g << 8) | b)
+                self.palettes.append(pal)
+
+                png_bytes = self.png_header_41 + plte_part + self.png_trns_8 + padded_trns + trns_crc + self.png_idat_iend
                 atlas = QImage.fromData(png_bytes, "PNG")
                 self.png_atlases.append(atlas.convertToFormat(QImage.Format_ARGB32))
+
+        self.trailing_bytes = buf[pos:]
+
+    def format_summary(self) -> str:
+        """Human-readable format string for the Sprite Editor UI."""
+        if (self.flags & 0x20000000) != 0:
+            return f"PNG Atlas ({self.num_palettes} pal x {self.colors_per_palette} col)"
+        pal_name = {17476: "ARGB4444", 25861: "RGB565"}.get(self.pal_format, f"Pal:{self.pal_format}")
+        fmt_name = {
+            25840: "BitRLE",
+            10225: "RLE128",
+            22258: "PackBits",
+            5632: "4-bit",
+            1024: "2-bit",
+            512: "1-bit",
+            22018: "Raw8",
+        }.get(self.data_format, str(self.data_format))
+        return f"{pal_name} / {fmt_name} ({self.num_palettes} pal x {self.colors_per_palette} col)"
+
+    def clear_caches(self) -> None:
+        self._module_cache.clear()
+        self._frame_cache.clear()
+
+    def _build_png_atlas_bytes(self, pal_idx: int) -> tuple[bytes, bytes, bytes, bytes]:
+        """Build (plte_rgb, plte_crc, padded_trns, trns_crc) for a PNG-atlas palette."""
+        pal = self.palettes[pal_idx]
+        plte_rgb = bytearray(self.colors_per_palette * 3)
+        padded_trns = bytearray(self.colors_per_palette)
+        for c_i in range(self.colors_per_palette):
+            argb = pal[c_i] if c_i < len(pal) else 0
+            padded_trns[c_i] = (argb >> 24) & 0xFF
+            plte_rgb[c_i * 3] = (argb >> 16) & 0xFF
+            plte_rgb[c_i * 3 + 1] = (argb >> 8) & 0xFF
+            plte_rgb[c_i * 3 + 2] = argb & 0xFF
+
+        plte_rgb_b = bytes(plte_rgb)
+        padded_trns_b = bytes(padded_trns)
+        plte_crc = struct.pack(">I", zlib.crc32(b"PLTE" + plte_rgb_b) & 0xFFFFFFFF)
+        trns_crc = struct.pack(">I", zlib.crc32(b"tRNS" + padded_trns_b) & 0xFFFFFFFF)
+        return plte_rgb_b, plte_crc, padded_trns_b, trns_crc
+
+    def set_palette_color(self, palette_idx: int, color_idx: int, argb: int) -> None:
+        """Edit a single palette color in memory (supports both indexed and PNG atlas sprites)."""
+        if not (0 <= palette_idx < self.num_palettes):
+            raise IndexError(f"Palette index out of range: {palette_idx}")
+        if not (0 <= color_idx < self.colors_per_palette):
+            raise IndexError(f"Color index out of range: {color_idx}")
+
+        # Snap to exact representable value for the sprite's binary palette format
+        a = (argb >> 24) & 0xFF
+        r = (argb >> 16) & 0xFF
+        g = (argb >> 8) & 0xFF
+        b = argb & 0xFF
+
+        if (self.flags & 0x1000000) != 0:
+            if self.pal_format == 17476:  # ARGB4444
+                a = (a >> 4) * 17
+                r = (r >> 4) * 17
+                g = (g >> 4) * 17
+                b = (b >> 4) * 17
+                argb = (a << 24) | (r << 16) | (g << 8) | b
+            elif self.pal_format == 25861:  # RGB565
+                if a < 128:
+                    argb = 0x00000000
+                else:
+                    r = (r >> 3) << 3
+                    g = (g >> 2) << 2
+                    b = (b >> 3) << 3
+                    argb = 0xFF000000 | (r << 16) | (g << 8) | b
+
+        self.palettes[palette_idx][color_idx] = argb
+        self.clear_caches()
+
+        if (self.flags & 0x20000000) != 0 and palette_idx < len(self.png_atlases):
+            plte_rgb, plte_crc, padded_trns, trns_crc = self._build_png_atlas_bytes(palette_idx)
+            png_bytes = (
+                self.png_header_41 + plte_rgb + plte_crc + self.png_trns_8 + padded_trns + trns_crc + self.png_idat_iend
+            )
+            self.png_atlases[palette_idx] = QImage.fromData(png_bytes, "PNG").convertToFormat(QImage.Format_ARGB32)
+
+    def replace_module_image(self, mod_idx: int, image: QImage, palette_idx: int = 0) -> None:
+        """Replace a module's pixels in an indexed (0x1000000) BSprite by quantizing to the active palette."""
+        if (self.flags & 0x1000000) == 0:
+            raise ValueError("Direct module replacement is only supported for indexed (0x1000000) BSprite files.")
+        if not (0 <= mod_idx < self.num_modules):
+            raise IndexError(f"Module index out of range: {mod_idx}")
+        if image.isNull():
+            raise ValueError("Replacement image is empty or invalid.")
+
+        img = image.convertToFormat(QImage.Format_ARGB32)
+        new_w, new_h = img.width(), img.height()
+        if new_w <= 0 or new_h <= 0 or new_w > 255 or new_h > 255:
+            raise ValueError(f"Module dimensions must be between 1x1 and 255x255, got {new_w}x{new_h}.")
+
+        pal_idx = max(0, min(palette_idx, max(0, self.num_palettes - 1)))
+        pal = self.palettes[pal_idx]
+
+        # Decode all other modules to raw 8-bit indices so the whole sprite uses universal Raw8 (22018)
+        if self.data_format != 22018:
+            raw_chunks: list[bytes] = []
+            for idx in range(self.num_modules):
+                if idx == mod_idx:
+                    raw_chunks.append(b"")
+                else:
+                    w_i, h_i = self.mod_w[idx], self.mod_h[idx]
+                    raw_chunks.append(bytes(self._decode_indices(self.module_chunks[idx], w_i * h_i)))
+            self.module_chunks = raw_chunks
+            self.data_format = 22018
+
+        # Prepare palette lookup (separate transparent index if present)
+        transparent_idx: int | None = None
+        pal_rgba: list[tuple[int, int, int, int]] = []
+        for idx, argb in enumerate(pal):
+            a = (argb >> 24) & 0xFF
+            r = (argb >> 16) & 0xFF
+            g = (argb >> 8) & 0xFF
+            b = argb & 0xFF
+            pal_rgba.append((a, r, g, b))
+            if a < 16 and transparent_idx is None:
+                transparent_idx = idx
+
+        color_cache: dict[tuple[int, int, int, int], int] = {}
+        new_indices = bytearray(new_w * new_h)
+
+        for y in range(new_h):
+            row_off = y * new_w
+            for x in range(new_w):
+                qc = img.pixelColor(x, y)
+                key = (qc.alpha(), qc.red(), qc.green(), qc.blue())
+                best = color_cache.get(key)
+                if best is None:
+                    a, r, g, b = key
+                    if a < 128 and transparent_idx is not None:
+                        best = transparent_idx
+                    else:
+                        best = 0
+                        best_dist = 10**12
+                        for p_i, (pa, pr, pg, pb) in enumerate(pal_rgba):
+                            da = a - pa
+                            dr = r - pr
+                            dg = g - pg
+                            db = b - pb
+                            dist = da * da * 2 + dr * dr + dg * dg + db * db
+                            if dist < best_dist:
+                                best_dist = dist
+                                best = p_i
+                    color_cache[key] = best
+                new_indices[row_off + x] = best
+
+        self.mod_w[mod_idx] = new_w
+        self.mod_h[mod_idx] = new_h
+        self.module_chunks[mod_idx] = bytes(new_indices)
+        self.clear_caches()
+
+    def to_bytes(self) -> bytes:
+        """Serialize the BSprite (including any edited palettes or modules) back to binary."""
+        out = bytearray()
+        out.append(self.version & 0xFF)
+        out.extend(struct.pack("<H", self.num_modules))
+
+        if self.num_modules > 0:
+            if self.version == 1:
+                out.extend(bytes(x & 0xFF for x in self.mod_x))
+                out.extend(bytes(y & 0xFF for y in self.mod_y))
+            out.extend(struct.pack(f"<{self.num_modules}H", *self.mod_w))
+            out.extend(struct.pack(f"<{self.num_modules}H", *self.mod_h))
+
+        num_fmod = len(self.fmod_id)
+        out.extend(struct.pack("<H", num_fmod))
+        if num_fmod > 0:
+            out.extend(bytes(v & 0xFF for v in self.fmod_id))
+            out.extend(struct.pack(f"<{num_fmod}b", *self.fmod_ox))
+            out.extend(struct.pack(f"<{num_fmod}b", *self.fmod_oy))
+            out.extend(bytes(v & 0xFF for v in self.fmod_flags))
+
+        num_frames = len(self.frame_fmod_count)
+        out.extend(struct.pack("<H", num_frames))
+        if num_frames > 0:
+            out.extend(bytes(v & 0xFF for v in self.frame_fmod_count))
+
+        num_aframes = len(self.aframe_id)
+        out.extend(struct.pack("<H", num_aframes))
+        if num_aframes > 0:
+            out.extend(bytes(v & 0xFF for v in self.aframe_id))
+            out.extend(bytes(v & 0xFF for v in self.aframe_dur))
+            out.extend(struct.pack(f"<{num_aframes}b", *self.aframe_ox))
+            out.extend(struct.pack(f"<{num_aframes}b", *self.aframe_oy))
+            out.extend(bytes(v & 0xFF for v in self.aframe_flags))
+
+        num_anims = len(self.anim_aframe_count)
+        out.extend(struct.pack("<H", num_anims))
+        if num_anims > 0:
+            out.extend(bytes(v & 0xFF for v in self.anim_aframe_count))
+
+        if self.num_modules <= 0:
+            return bytes(out)
+
+        out.extend(self.pre_flags_bytes[:2].ljust(2, b"\x00"))
+        out.extend(struct.pack("<I", self.flags))
+
+        if (self.flags & 0x1000000) != 0:
+            out.extend(struct.pack("<H", self.pal_format))
+            out.append(self.num_palettes & 0xFF)
+            out.append(0 if self.colors_per_palette == 256 else (self.colors_per_palette & 0xFF))
+
+            for pal in self.palettes:
+                for argb in pal:
+                    a = (argb >> 24) & 0xFF
+                    r = (argb >> 16) & 0xFF
+                    g = (argb >> 8) & 0xFF
+                    b = argb & 0xFF
+                    if self.pal_format == 17476:  # ARGB4444
+                        c16 = ((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+                    elif self.pal_format == 25861:  # RGB565
+                        if a < 128:
+                            c16 = 63519
+                        else:
+                            c16 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+                            if c16 == 63519:
+                                c16 = 63551
+                    else:
+                        c16 = 0
+                    out.extend(struct.pack("<H", c16))
+
+            out.extend(struct.pack("<H", self.data_format))
+            for chunk in self.module_chunks:
+                out.extend(struct.pack("<H", len(chunk)))
+                out.extend(chunk)
+
+        elif (self.flags & 0x20000000) != 0:
+            out.append(self.num_palettes & 0xFF)
+            out.append(0 if self.colors_per_palette == 256 else (self.colors_per_palette & 0xFF))
+            out.extend(struct.pack("<H", len(self.png_idat_iend)))
+            out.extend(self.png_header_41)
+            out.extend(self.png_trns_8)
+            out.extend(self.png_idat_iend)
+
+            for pal_idx in range(self.num_palettes):
+                plte_rgb, plte_crc, padded_trns, trns_crc = self._build_png_atlas_bytes(pal_idx)
+                # Trim trailing 0xFF entries down to at least original trns_len (max 255 for uint8)
+                trns_len = self.colors_per_palette
+                while trns_len > 0 and padded_trns[trns_len - 1] == 0xFF:
+                    trns_len -= 1
+                if pal_idx < len(self.png_trns_lens):
+                    trns_len = max(trns_len, self.png_trns_lens[pal_idx])
+                trns_len = min(255, trns_len)
+                out.append(trns_len & 0xFF)
+                out.extend(plte_rgb)
+                out.extend(plte_crc)
+                out.extend(padded_trns[:trns_len])
+                out.extend(trns_crc)
+
+        out.extend(self.trailing_bytes)
+        return bytes(out)
 
     def _decode_indices(self, chunk: bytes, pixel_count: int) -> list[int]:
         out: list[int] = []
@@ -436,7 +739,6 @@ class BSprite:
         palette_idx: int = 0,
         flags: int = 0,
     ) -> list[tuple[QImage, int, int]]:
-        """Collect transformed module images and their exact (x, y) coordinates for a frame."""
         ops: list[tuple[int, int, int, int]] = []
         self._collect_draw_ops(frame_idx, ox, oy, flags, ops)
         return self._ops_to_render_parts(ops, palette_idx)
@@ -450,7 +752,6 @@ class BSprite:
         palette_idx: int = 0,
         flags: int = 0,
     ) -> list[tuple[QImage, int, int]]:
-        """Replicate d.a(anim, aframe, x, y, flags) to collect positioned module images."""
         if not self.anim_aframe_count:
             return self.collect_frame_render_parts(0, ox, oy, palette_idx, flags)
 
@@ -475,6 +776,25 @@ class BSprite:
 
         return self.collect_frame_render_parts(frame_id, nx, ny, palette_idx, next_flags)
 
+    def render_anim_frame(self, anim_idx: int, aframe_idx: int = 0, palette_idx: int = 0) -> QImage:
+        """Render a single animation frame into a cropped ARGB32 QImage."""
+        parts = self.collect_anim_render_parts(anim_idx, aframe_idx, 0, 0, palette_idx)
+        if not parts:
+            return QImage()
+        min_x = min(x for _, x, _ in parts)
+        min_y = min(y for _, _, y in parts)
+        max_x = max(x + img.width() for img, x, _ in parts)
+        max_y = max(y + img.height() for img, _, y in parts)
+        if max_x <= min_x or max_y <= min_y:
+            return QImage()
+        canvas = QImage(max_x - min_x, max_y - min_y, QImage.Format_ARGB32)
+        canvas.fill(0x00000000)
+        p = QPainter(canvas)
+        for img, x, y in parts:
+            p.drawImage(x - min_x, y - min_y, img)
+        p.end()
+        return canvas
+
     def render_frame(
         self,
         frame_idx: int,
@@ -482,7 +802,6 @@ class BSprite:
         flags: int = 0,
         preserve_origin: bool = True,
     ) -> QImage:
-        """Render a frame into an ARGB32 QImage, preserving (0,0) alignment by default."""
         pal_idx = max(0, min(palette_idx, max(0, self.num_palettes - 1)))
         key = (frame_idx, pal_idx, flags & 0x07, preserve_origin)
         if key in self._frame_cache:
@@ -543,8 +862,6 @@ class BrickTilesetResolver:
             int(item["tile_id"]): item for item in brick_attributes
         }
         self.tileset_grid: list[list[int]] = tileset_map["grid"] if tileset_map else []
-
-        # (material_type, shape_variant) -> full tag 2 row from /l[1] (j.j[f][...])
         self.brick_defs: dict[tuple[int, int], list[int]] = {}
         self.brick_rules: dict[tuple[int, int], tuple[int, int]] = {}
         self.world_configs: list[list[int]] = []
@@ -553,8 +870,7 @@ class BrickTilesetResolver:
             tag = int(rec.get("tag", -1))
             vals = [int(v) for v in rec.get("values", [])]
             if tag == 2 and len(vals) >= 8:
-                mat = vals[1]
-                var = vals[2]
+                mat, var = vals[1], vals[2]
                 self.brick_defs[(mat, var)] = vals
                 self.brick_rules[(mat, var)] = (vals[6], vals[7])
             elif tag == 6 and len(vals) >= 5:
@@ -565,7 +881,6 @@ class BrickTilesetResolver:
         self._render_cache: dict[tuple[int, int, int, int], BrickSpriteRender] = {}
 
     def get_si_sprite(self, entry_idx: int) -> BSprite | None:
-        """Lazy-load any BSprite entry from /si by its archive index."""
         if entry_idx in self._si_sprites:
             return self._si_sprites[entry_idx]
         if 0 <= entry_idx < len(self._si_entries) and self._si_entries[entry_idx]:
@@ -603,7 +918,6 @@ class BrickTilesetResolver:
         return self.brick_rules.get((int(attr["material_type"]), int(attr["shape_variant"])))
 
     def is_valid_brick_anchor(self, tile_id: int) -> bool:
-        """Return True only for real game-defined brick anchors (excludes Var:0/14/15 complements)."""
         attr = self.attrs_by_id.get(tile_id)
         if not attr:
             return False
@@ -612,9 +926,7 @@ class BrickTilesetResolver:
         return self.get_brick_rule(tile_id) is not None
 
     def get_canonical_palette_bricks(self) -> list[int]:
-        """Return sorted canonical tile IDs for all real bricks defined in /l[1] (no complements or dupes)."""
         seen_raw: dict[int, int] = {}
-
         if self.tileset_grid:
             num_cols = len(self.tileset_grid[0])
             num_rows = len(self.tileset_grid)
@@ -636,7 +948,6 @@ class BrickTilesetResolver:
         return sorted(seen_raw.values())
 
     def get_stamp_constraints(self, tile_id: int) -> tuple[int, int, int, int, int, int]:
-        """Return (min_w, max_w, default_w, min_h, max_h, default_h) for stamping this brick."""
         attr = self.attrs_by_id.get(tile_id)
         rule = self.get_brick_rule(tile_id)
         if not attr or rule is None:
@@ -648,7 +959,6 @@ class BrickTilesetResolver:
 
         if 7 <= var <= 10 and mat < 5:
             return (2, 2, 2, 1, 1, 1)
-
         if rule_w == 0 and rule_h == 0:
             return (2, 23, 2, 2, 20, 2)
         if rule_w == 0:
@@ -658,8 +968,7 @@ class BrickTilesetResolver:
             w = max(1, rule_w)
             return (w, w, w, 2, 20, 2)
 
-        w = max(1, rule_w)
-        h = max(1, rule_h)
+        w, h = max(1, rule_w), max(1, rule_h)
         return (w, w, w, h, h, h)
 
     def get_size_mode_label(self, tile_id: int) -> str:
@@ -683,14 +992,12 @@ class BrickTilesetResolver:
         return 0
 
     def build_brick_stamp(self, tile_id: int, span_w: int, span_h: int) -> list[list[int]]:
-        """Build the exact span_h x span_w tile ID matrix (anchor + Var:0 fill + Var:14/15 caps)."""
         min_w, max_w, _, min_h, max_h, _ = self.get_stamp_constraints(tile_id)
         w = max(min_w, min(max_w, span_w))
         h = max(min_h, min(max_h, span_h))
 
         stamp = [[0 for _ in range(w)] for _ in range(h)]
         stamp[0][0] = tile_id
-
         if w == 1 and h == 1:
             return stamp
 
@@ -727,16 +1034,14 @@ class BrickTilesetResolver:
                 stamp[cy][cx] = safe_complement(n7 + dx, n8 + dy)
 
         if rule_w == 0 and w >= 2:
-            end_x_tid = stamp[0][w - 1]
-            end_x_attr = self.attrs_by_id.get(end_x_tid)
+            end_x_attr = self.attrs_by_id.get(stamp[0][w - 1])
             if not end_x_attr or int(end_x_attr["shape_variant"]) != 14:
                 fallback_14 = self._find_tile_by_attr(mat, 14)
                 if fallback_14 > 0:
                     stamp[0][w - 1] = fallback_14
 
         if rule_h == 0 and h >= 2:
-            end_y_tid = stamp[h - 1][0]
-            end_y_attr = self.attrs_by_id.get(end_y_tid)
+            end_y_attr = self.attrs_by_id.get(stamp[h - 1][0])
             if not end_y_attr or int(end_y_attr["shape_variant"]) != 15:
                 fallback_15 = self._find_tile_by_attr(mat, 15)
                 if fallback_15 > 0:
@@ -745,7 +1050,6 @@ class BrickTilesetResolver:
         return stamp
 
     def extract_bricks_from_grid(self, grid: list[list[int]]) -> list[tuple[int, int, int, int, int]]:
-        """Replicate j.a(short[][], short[][], int) in j.java to resolve multi-cell bricks."""
         if not grid or not grid[0]:
             return []
 
@@ -763,10 +1067,7 @@ class BrickTilesetResolver:
                     continue
 
                 attr = self.attrs_by_id.get(tile_id)
-                if attr is None:
-                    continue
-
-                if int(attr["shape_variant"]) in (14, 15):
+                if attr is None or int(attr["shape_variant"]) in (14, 15):
                     continue
 
                 rule = self.get_brick_rule(tile_id)
@@ -827,7 +1128,6 @@ class BrickTilesetResolver:
         return bricks
 
     def get_world_palette(self, world_index: int) -> int:
-        """Return world brick palette j.m[world][5] as used by a.java (a[69].c(j.m[j.cI][5]))."""
         if 0 <= world_index < len(self.world_configs) and len(self.world_configs[world_index]) > 5:
             pal = int(self.world_configs[world_index][5])
             if 0 <= pal < self.sprite.num_palettes:
@@ -841,7 +1141,6 @@ class BrickTilesetResolver:
         span_h: int = 1,
         palette_idx: int = 0,
     ) -> BrickSpriteRender:
-        """Compose base /si[8] tiles plus special /si[6], /si[12], /si[29], and /si[20+j[f][8]] sprites."""
         pal_idx = max(0, min(palette_idx, max(0, self.sprite.num_palettes - 1)))
         key = (tile_id, span_w, span_h, pal_idx)
         if key in self._render_cache:
@@ -861,21 +1160,16 @@ class BrickTilesetResolver:
 
         parts: list[tuple[QImage, int, int]] = []
 
-        # 1. Rolling bumper sphere (t == 13): g.java draws j.a[67] (/si[6]) frame 0 centered on brick
         if brick_t == 13:
             bumper_sp = self.get_si_sprite(SI_BUMPER_ENTRY)
             if bumper_sp is not None:
-                bx = (span_w * 5) - 10
-                by = (span_h * 5) - 10
-                parts.extend(bumper_sp.collect_frame_render_parts(0, bx, by, palette_idx=0))
+                parts.extend(bumper_sp.collect_frame_render_parts(0, (span_w * 5) - 10, (span_h * 5) - 10, 0))
 
-        # 2. Falling / crushing block (t == 12): e.java case 11 draws j.a[73] (/si[12]) anim 1
         elif brick_t == 12:
             fall_sp = self.get_si_sprite(SI_FALLING_BLOCK_ENTRY)
             if fall_sp is not None:
-                parts.extend(fall_sp.collect_anim_render_parts(1, 0, 0, 0, palette_idx=0))
+                parts.extend(fall_sp.collect_anim_render_parts(1, 0, 0, 0, 0))
 
-        # 3. Standard bricks, switches (b[0] == 19), and animated brick overlays (j[f][8] >= 0)
         else:
             raw_byte = int(attr["raw_byte"]) & 0xFF
             anchor = self._patch_lookup.get(raw_byte)
@@ -905,15 +1199,13 @@ class BrickTilesetResolver:
                             dy = 0 if cy == 0 else (2 if cy == span_h - 1 else 1)
                             add_base_tile(n7 + dx, n8 + dy, cx * 10, cy * 10)
 
-            # Switch bricks (a.java b(Graphics): j.a[90] = /si[29] frames 0, 1, 2)
             if behavior == 19:
                 sw_sp = self.get_si_sprite(SI_SWITCH_ENTRY)
                 if sw_sp is not None:
                     for k in range(span_w):
                         f_id = 0 if k == 0 else (2 if k == span_w - 1 else 1)
-                        parts.extend(sw_sp.collect_frame_render_parts(f_id, k * 10, 0, palette_idx=0))
+                        parts.extend(sw_sp.collect_frame_render_parts(f_id, k * 10, 0, 0))
 
-            # Special animated sprite overlay (a.java constructor: slot = 81 + j[f][8] -> /si[20 + j[f][8]])
             if overlay_offset >= 0:
                 ov_sp = self.get_si_sprite(20 + overlay_offset)
                 if ov_sp is not None:
@@ -921,7 +1213,7 @@ class BrickTilesetResolver:
                     anim_id = 0 if is_centered else overlay_anim
                     ox = (span_w * 5) if is_centered else 0
                     oy = (span_h * 5) if is_centered else 0
-                    parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, palette_idx=0))
+                    parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, 0))
 
         if not parts:
             self._render_cache[key] = empty_res
@@ -952,13 +1244,7 @@ class BrickTilesetResolver:
         self._render_cache[key] = res
         return res
 
-    def get_brick_pixmap(
-        self,
-        tile_id: int,
-        span_w: int = 1,
-        span_h: int = 1,
-        palette_idx: int = 0,
-    ) -> QPixmap:
+    def get_brick_pixmap(self, tile_id: int, span_w: int = 1, span_h: int = 1, palette_idx: int = 0) -> QPixmap:
         return self.get_brick_render(tile_id, span_w, span_h, palette_idx).pixmap
 
     def get_world_bg_name(self, world_index: int) -> str:
@@ -968,6 +1254,34 @@ class BrickTilesetResolver:
         return f"bg0{(world_index % 8) + 1}"
 
 
+def build_contact_sheet_image(sprite: BSprite, palette_index: int = 0) -> QImage:
+    """Render all frames of a BSprite into a single labeled contact sheet QImage."""
+    total_frames = len(sprite.frame_fmod_count)
+    cols = 16
+    cell_w, cell_h = 44, 48
+    rows = max(1, math.ceil(max(1, total_frames) / cols))
+    sheet = QImage(cols * cell_w, rows * cell_h, QImage.Format_ARGB32)
+    sheet.fill(QColor("#1B1F27"))
+    p = QPainter(sheet)
+    p.setFont(QFont("Consolas", 7))
+
+    for f_idx in range(total_frames):
+        col = f_idx % cols
+        row = f_idx // cols
+        rx, ry = col * cell_w, row * cell_h
+        p.setPen(QPen(QColor("#333B48"), 1))
+        p.drawRect(rx, ry, cell_w, cell_h)
+        p.setPen(QColor("#AEB8C4"))
+        p.drawText(rx + 2, ry + 10, f"#{f_idx}")
+
+        img = sprite.render_frame(f_idx, palette_index, preserve_origin=True)
+        if not img.isNull():
+            p.drawImage(rx + 4, ry + 14, img)
+
+    p.end()
+    return sheet
+
+
 def export_sprite_frames(
     archive_path: str,
     entry_index: int,
@@ -975,7 +1289,6 @@ def export_sprite_frames(
     output_dir: str,
     make_sheet: bool = False,
 ) -> None:
-    """CLI helper: render frames of a BSprite entry to individual PNGs or a labeled contact sheet."""
     entries = read_archive_entries(archive_path)
     if entry_index < 0 or entry_index >= len(entries) or not entries[entry_index]:
         raise ValueError(f"Entry {entry_index} is missing or empty in '{archive_path}'.")
@@ -985,28 +1298,7 @@ def export_sprite_frames(
     total_frames = len(sprite.frame_fmod_count)
 
     if make_sheet:
-        cols = 16
-        cell_w, cell_h = 44, 48
-        rows = max(1, math.ceil(total_frames / cols))
-        sheet = QImage(cols * cell_w, rows * cell_h, QImage.Format_ARGB32)
-        sheet.fill(QColor("#1B1F27"))
-        p = QPainter(sheet)
-        p.setFont(QFont("Consolas", 7))
-
-        for f_idx in range(total_frames):
-            col = f_idx % cols
-            row = f_idx // cols
-            rx, ry = col * cell_w, row * cell_h
-            p.setPen(QPen(QColor("#333B48"), 1))
-            p.drawRect(rx, ry, cell_w, cell_h)
-            p.setPen(QColor("#AEB8C4"))
-            p.drawText(rx + 2, ry + 10, f"#{f_idx}")
-
-            img = sprite.render_frame(f_idx, palette_index, preserve_origin=True)
-            if not img.isNull():
-                p.drawImage(rx + 4, ry + 14, img)
-
-        p.end()
+        sheet = build_contact_sheet_image(sprite, palette_index)
         sheet_path = os.path.join(output_dir, f"sheet_entry{entry_index:02d}_pal{palette_index}.png")
         sheet.save(sheet_path, "PNG")
         print(

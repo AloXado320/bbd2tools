@@ -13,6 +13,7 @@ from src.ui.ui_archive import ArchiveManagerTab
 from src.ui.ui_level import LevelEditorTab
 from src.ui.ui_sprite import SpriteEditorTab
 from src.ui.ui_string import StringEditorTab
+from src.ui.ui_subgrid import MovingSubgridTab
 
 
 KNOWN_ARCHIVES = ("snd", "l", "s", "sm", "sb", "si", "d1")
@@ -61,9 +62,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(self.tabs)
 
         self.level_tab = LevelEditorTab()
-        self.level_tab.modified.connect(self._mark_dirty)
+        self.level_tab.modified.connect(self._on_level_modified)
         self.level_tab.status_message.connect(self.statusBar().showMessage)
         self.tabs.addTab(self.level_tab, "Level Editor (/l)")
+
+        self.subgrid_tab = MovingSubgridTab()
+        self.subgrid_tab.subgrid_modified.connect(self._on_subgrid_modified)
+        self.subgrid_tab.status_message.connect(self.statusBar().showMessage)
+        self.tabs.addTab(self.subgrid_tab, "Sub-Grids (/l[68+])")
 
         self.sprite_tab = SpriteEditorTab()
         self.sprite_tab.sprite_modified.connect(self._on_sprite_modified)
@@ -86,6 +92,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def _mark_dirty(self) -> None:
         self.dirty = True
 
+    def _on_level_modified(self) -> None:
+        self.dirty = True
+        self.subgrid_tab.refresh_usage()
+
+    def _on_subgrid_modified(self) -> None:
+        self.dirty = True
+        self.level_tab.refresh_moving_overlays()
+
     def _rebuild_tileset_resolver(self) -> None:
         self.tileset_resolver = None
         if self.jar_session is None or self.level_model is None:
@@ -104,13 +118,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 tileset_map=self.level_model.tileset_map,
             )
 
+    def _reload_level_tabs(self) -> None:
+        self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
+        self.subgrid_tab.load_data(self.level_model, self.tileset_resolver)
+
     def _on_sprite_modified(self, archive_name: str, _: int, __: bytes) -> None:
         self.dirty = True
         if self.archive_tab.archive_combo.currentText() == archive_name:
             self.archive_tab._populate_table(archive_name)
         if archive_name.lstrip("/") == "si" and self.level_model is not None:
             self._rebuild_tileset_resolver()
-            self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
+            self._reload_level_tabs()
 
     def _on_archive_entry_replaced(self, archive_name: str, _: int) -> None:
         logical = archive_name.lstrip("/")
@@ -121,12 +139,12 @@ class MainWindow(QtWidgets.QMainWindow):
         if logical == "l":
             self.level_model = decode_levels_bytes(write_archive_bytes(payloads))
             self._rebuild_tileset_resolver()
-            self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
+            self._reload_level_tabs()
         elif logical in ("si", "sm", "sb", "d1"):
             self.sprite_tab.load_archives(self.archive_tab.archive_buffers)
             if logical == "si" and self.level_model is not None:
                 self._rebuild_tileset_resolver()
-                self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
+                self._reload_level_tabs()
         elif logical == "s":
             strings, has_idx = decode_string_archive_bytes(write_archive_bytes(payloads))
             self.string_tab.load_strings(strings, has_idx)
@@ -156,7 +174,7 @@ class MainWindow(QtWidgets.QMainWindow):
             else:
                 self.level_model = None
                 self.tileset_resolver = None
-            self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
+            self._reload_level_tabs()
 
             if session.resolve_name("s") is not None:
                 strings, has_idx = decode_string_archive_bytes(session.read_file("s"))

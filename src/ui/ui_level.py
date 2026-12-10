@@ -208,7 +208,7 @@ class LevelEditorTab(QtWidgets.QWidget):
         return pm
 
     def _build_moving_group_overlays(self, lvl: dict[str, Any]) -> list[tuple[float, float, int, int, int]]:
-        """Resolve opcode 22 moving_group sub-grids (/l entries 68 + params[3])."""
+        """Resolve opcode 22 moving_group sub-grids from in-memory moving_subgrids (/l[68 + params[3]])."""
         if self._level_model is None or self._resolver is None:
             return []
 
@@ -225,23 +225,28 @@ class LevelEditorTab(QtWidgets.QWidget):
             layout_mode = int(params[0])
             anchor_col = float(ev.get("x", 0)) / 10.0
             anchor_row = float(ev.get("y", 0)) / 10.0
-            sub_idx = 68 + int(params[3])
+            sub_id = int(params[3])
             max_bricks = int(params[4])
             spacing_px = int(params[6])
             if spacing_px >= 256:
                 spacing_px -= 65536
             spacing_cells = spacing_px / 10.0
 
-            if sub_idx < 0 or sub_idx >= len(self._level_model.raw_entries):
-                continue
-            sub_raw = self._level_model.raw_entries[sub_idx]
-            if len(sub_raw) < 4:
-                continue
-            sw, sh = sub_raw[0], sub_raw[1]
-            if len(sub_raw) < 4 + sw * sh:
-                continue
+            sub_data = self._level_model.moving_subgrids.get(sub_id)
+            if sub_data is not None:
+                sub_grid = sub_data["grid"]
+            else:
+                sub_idx = 68 + sub_id
+                if sub_idx < 0 or sub_idx >= len(self._level_model.raw_entries):
+                    continue
+                sub_raw = self._level_model.raw_entries[sub_idx]
+                if len(sub_raw) < 4:
+                    continue
+                sw, sh = sub_raw[0], sub_raw[1]
+                if len(sub_raw) < 4 + sw * sh:
+                    continue
+                sub_grid = decode_grid(sub_raw[4 : 4 + sw * sh], sw, sh)
 
-            sub_grid = decode_grid(sub_raw[4 : 4 + sw * sh], sw, sh)
             extracted = self._resolver.extract_bricks_from_grid(sub_grid)
             if max_bricks > 0:
                 extracted = extracted[:max_bricks]
@@ -276,6 +281,15 @@ class LevelEditorTab(QtWidgets.QWidget):
                         overlays.append((gx, gy, tid, span_w, span_h))
 
         return overlays
+
+    def refresh_moving_overlays(self) -> None:
+        """Refresh moving_group overlays on the canvas after a sub-grid is edited."""
+        lvl = self._current_level()
+        if lvl is None:
+            return
+        kind, _ = self.layer_combo.currentData() if self.layer_combo.count() > 0 else ("base", 0)
+        self.canvas.moving_overlays = self._build_moving_group_overlays(lvl) if kind == "base" else []
+        self.canvas.update()
 
     def _refresh_canvas_events(self, select_row: int = -1) -> None:
         lvl = self._current_level()

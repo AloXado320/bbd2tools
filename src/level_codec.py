@@ -13,13 +13,15 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from parser import read_archive_bytes, write_archive_bytes
+from parser import read_archive_bytes, write_archive_bytes, write_archive_entries
 
 
 LEVELS_MANIFEST = "levels_manifest.json"
 CAMPAIGN_START_INDEX = 2
 CAMPAIGN_LEVEL_COUNT = 64  # 8 worlds x 8 stages
 TILESET_MAP_INDEX = 67
+MOVING_SUBGRID_START = 68  # /l[68..86] referenced by opcode 22 (68 + params[3])
+MOVING_SUBGRID_END = 87    # Exclusive; /l[87] is Survival/Time Attack, /l[88..90] are Duel & Brick Rush
 
 POWERUP_NAMES: dict[int, str] = {
     1: "Extra Life (+1UP)",
@@ -65,11 +67,12 @@ class LevelArchiveModel:
     brick_properties: list[dict[str, Any]]
     levels: list[dict[str, Any]]
     tileset_map: dict[str, Any] | None
+    moving_subgrids: dict[int, dict[str, Any]] = field(default_factory=dict)
     raw_entries: list[bytes] = field(default_factory=list)
 
 
 def decode_tile_byte(raw_byte: int) -> int:
-    """Replicate j.a(byte) in code.java: 0xFF -> 0 (empty), 0x00..0xFE -> 1..255."""
+    """Replicate j.a(byte) in j.java: 0xFF -> 0 (empty), 0x00..0xFE -> 1..255."""
     return 0 if raw_byte == 0xFF else ((raw_byte + 1) & 0xFF)
 
 
@@ -409,6 +412,45 @@ def encode_campaign_level(level_data: dict[str, Any]) -> bytes:
     return bytes(out)
 
 
+def decode_moving_subgrid(raw: bytes, sub_id: int) -> dict[str, Any]:
+    """Decode a moving_group sub-grid (/l[68 + sub_id]) per j.g() in j.java."""
+    if len(raw) < 4:
+        raise ValueError(f"Sub-grid {sub_id} buffer too small ({len(raw)} bytes).")
+    width, height = raw[0], raw[1]
+    header_pad = [raw[2], raw[3]]
+    grid_end = 4 + width * height
+    if width <= 0 or height <= 0 or len(raw) < grid_end:
+        raise ValueError(f"Sub-grid {sub_id} truncated: {width}x{height} requires {grid_end} bytes, got {len(raw)}.")
+
+    grid = decode_grid(raw[4:grid_end], width, height)
+    events = decode_event_stream(raw[grid_end:]) if len(raw) > grid_end else []
+    return {
+        "subgrid_id": sub_id,
+        "archive_index": MOVING_SUBGRID_START + sub_id,
+        "width": width,
+        "height": height,
+        "header_pad": header_pad,
+        "grid": grid,
+        "events": events,
+    }
+
+
+def encode_moving_subgrid(data: dict[str, Any]) -> bytes:
+    """Encode a moving_group sub-grid JSON dictionary back to /l[68 + sub_id] binary."""
+    width = int(data["width"])
+    height = int(data["height"])
+    pad = [int(b) & 0xFF for b in data.get("header_pad", [0, 0])]
+    while len(pad) < 2:
+        pad.append(0)
+
+    out = bytearray([width & 0xFF, height & 0xFF, pad[0], pad[1]])
+    out.extend(encode_grid(data["grid"], width, height))
+    events = data.get("events", [])
+    if events:
+        out.extend(encode_event_stream(events))
+    return bytes(out)
+
+
 def decode_tileset_entry(raw: bytes) -> dict[str, Any]:
     width, height = raw[0], raw[1]
     pad = [raw[2], raw[3]]
@@ -443,11 +485,24 @@ def decode_levels_bytes(raw_l_archive: bytes) -> LevelArchiveModel:
     if len(entries) > TILESET_MAP_INDEX and entries[TILESET_MAP_INDEX]:
         tileset_map = decode_tileset_entry(entries[TILESET_MAP_INDEX])
 
+    moving_subgrids: dict[int, dict[str, Any]] = {}
+    sub_limit = min(MOVING_SUBGRID_END, len(entries))
+    for entry_idx in range(MOVING_SUBGRID_START, sub_limit):
+        raw = entries[entry_idx]
+        if not raw:
+            continue
+        sub_id = entry_idx - MOVING_SUBGRID_START
+        try:
+            moving_subgrids[sub_id] = decode_moving_subgrid(raw, sub_id)
+        except ValueError:
+            continue
+
     return LevelArchiveModel(
         brick_attributes=brick_attrs,
         brick_properties=brick_props,
         levels=levels,
         tileset_map=tileset_map,
+        moving_subgrids=moving_subgrids,
         raw_entries=list(entries),
     )
 
@@ -463,6 +518,11 @@ def encode_levels_bytes(model: LevelArchiveModel) -> bytes:
 
     if model.tileset_map is not None and len(payloads) > TILESET_MAP_INDEX:
         payloads[TILESET_MAP_INDEX] = encode_tileset_entry(model.tileset_map)
+
+    for sub_id, sub_data in model.moving_subgrids.items():
+        entry_idx = MOVING_SUBGRID_START + sub_id
+        if 0 <= entry_idx < len(payloads):
+            payloads[entry_idx] = encode_moving_subgrid(sub_data)
 
     return write_archive_bytes(payloads)
 
@@ -504,6 +564,13 @@ def decode_levels_archive(l_archive_path: str, output_dir: str) -> None:
             with open(os.path.join(output_dir, filename), "w", encoding="utf-8") as f:
                 json.dump(model.tileset_map, f, indent=2)
             manifest_entries.append({"index": idx, "kind": "tileset_map", "file": filename})
+
+        elif MOVING_SUBGRID_START <= idx < MOVING_SUBGRID_END and (idx - MOVING_SUBGRID_START) in model.moving_subgrids:
+            sub_id = idx - MOVING_SUBGRID_START
+            filename = f"subgrid_{sub_id:02d}_l{idx}.json"
+            with open(os.path.join(output_dir, filename), "w", encoding="utf-8") as f:
+                json.dump(model.moving_subgrids[sub_id], f, indent=2)
+            manifest_entries.append({"index": idx, "kind": "moving_subgrid", "file": filename})
 
         else:
             filename = f"extra_{idx:02d}.bin"
@@ -551,10 +618,12 @@ def encode_levels_archive(input_dir: str, output_l_archive: str) -> None:
             payloads.append(encode_campaign_level(data))
         elif kind == "tileset_map":
             payloads.append(encode_tileset_entry(data))
+        elif kind == "moving_subgrid":
+            payloads.append(encode_moving_subgrid(data))
         else:
             raise ValueError(f"Unsupported entry kind '{kind}' in manifest.")
 
-    total_size = write_archive_bytes(output_l_archive, payloads)
+    total_size = write_archive_entries(output_l_archive, payloads)
     print(f"Done: compiled {len(payloads)} entries into '{output_l_archive}' ({total_size} bytes).")
 
 

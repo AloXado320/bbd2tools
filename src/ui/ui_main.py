@@ -12,6 +12,7 @@ from src.string_codec import decode_string_archive_bytes, encode_string_archive_
 from src.ui.ui_archive import ArchiveManagerTab
 from src.ui.ui_images import RootImagesTab
 from src.ui.ui_level import LevelEditorTab
+from src.ui.ui_rules import RulesEditorTab
 from src.ui.ui_sprite import SpriteEditorTab
 from src.ui.ui_string import StringEditorTab
 from src.ui.ui_subgrid import MovingSubgridTab
@@ -65,12 +66,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.level_tab = LevelEditorTab()
         self.level_tab.modified.connect(self._on_level_modified)
         self.level_tab.status_message.connect(self.statusBar().showMessage)
-        self.tabs.addTab(self.level_tab, "Levels (/l)")
+        self.tabs.addTab(self.level_tab, "Levels")
 
         self.subgrid_tab = MovingSubgridTab()
         self.subgrid_tab.subgrid_modified.connect(self._on_subgrid_modified)
         self.subgrid_tab.status_message.connect(self.statusBar().showMessage)
-        self.tabs.addTab(self.subgrid_tab, "Sub-Grids & Modes")
+        self.tabs.addTab(self.subgrid_tab, "Sub-Grids")
+
+        self.rules_tab = RulesEditorTab()
+        self.rules_tab.rules_modified.connect(self._on_rules_modified)
+        self.rules_tab.status_message.connect(self.statusBar().showMessage)
+        self.tabs.addTab(self.rules_tab, "Rules (/l[1])")
 
         self.sprite_tab = SpriteEditorTab()
         self.sprite_tab.sprite_modified.connect(self._on_sprite_modified)
@@ -80,12 +86,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.images_tab = RootImagesTab()
         self.images_tab.image_modified.connect(self._on_root_image_modified)
         self.images_tab.status_message.connect(self.statusBar().showMessage)
-        self.tabs.addTab(self.images_tab, "Images (PNG)")
+        self.tabs.addTab(self.images_tab, "Images")
 
         self.string_tab = StringEditorTab()
         self.string_tab.modified.connect(self._mark_dirty)
         self.string_tab.status_message.connect(self.statusBar().showMessage)
-        self.tabs.addTab(self.string_tab, "Strings (/s)")
+        self.tabs.addTab(self.string_tab, "Strings")
 
         self.archive_tab = ArchiveManagerTab()
         self.archive_tab.modified.connect(self._mark_dirty)
@@ -105,6 +111,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_subgrid_modified(self) -> None:
         self.dirty = True
         self.level_tab.refresh_moving_overlays()
+
+    def _on_rules_modified(self) -> None:
+        self.dirty = True
+        self._rebuild_tileset_resolver()
+        self._reload_level_tabs()
 
     def _on_root_image_modified(self, jar_name: str) -> None:
         self.dirty = True
@@ -151,6 +162,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.level_model = decode_levels_bytes(write_archive_bytes(payloads))
             self._rebuild_tileset_resolver()
             self._reload_level_tabs()
+            self.rules_tab.load_model(self.level_model)
         elif logical in ("si", "sm", "sb", "d1"):
             self.sprite_tab.load_archives(self.archive_tab.archive_buffers)
             if logical == "si" and self.level_model is not None:
@@ -187,6 +199,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.level_model = None
                 self.tileset_resolver = None
             self._reload_level_tabs()
+            self.rules_tab.load_model(self.level_model)
 
             if session.resolve_name("s") is not None:
                 strings, has_idx = decode_string_archive_bytes(session.read_file("s"))

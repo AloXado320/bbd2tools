@@ -11,16 +11,20 @@ from Qt import QtCore, QtGui, QtWidgets
 from src.jar_io import JarSession
 from src.level_codec import LevelArchiveModel, decode_grid
 from src.sprite_loader import BrickTilesetResolver
-from src.ui.event_editor import EventEditorDialog
-from src.ui.level_canvas import LevelCanvasWidget, fallback_color_for_tile
+from src.ui.event_editor import EventEditorDialog, default_event_for_type
+from src.ui.level_canvas import LevelCanvasWidget, SnapshotHistory, fallback_color_for_tile
 from src.ui.level_inspector import LevelInspectorPanel
 from src.ui.level_palette import LevelPalettePanel
 
 
+QAction = getattr(QtGui, "QAction", None) or QtWidgets.QAction
+
+
 class LevelEditorTab(QtWidgets.QWidget):
-    """Main Level Editor tab combining toolbar, palette, canvas, and event inspector."""
+    """Main Level Editor tab with layer management, Undo/Redo, palette, canvas, and event inspector."""
 
     modified = QtCore.Signal()
+    history_changed = QtCore.Signal()
     status_message = QtCore.Signal(str)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
@@ -29,6 +33,7 @@ class LevelEditorTab(QtWidgets.QWidget):
         self._level_model: LevelArchiveModel | None = None
         self._resolver: BrickTilesetResolver | None = None
         self._world_bg_cache: dict[str, QtGui.QPixmap] = {}
+        self._histories: dict[int, SnapshotHistory] = {}
 
         self._build_ui()
 
@@ -37,20 +42,24 @@ class LevelEditorTab(QtWidgets.QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
 
-        # Compact Row 1: Level, Layer, Scale, JSON I/O
+        # Compact Row 1: Level, Layer, Layers Menu, Scale, JSON I/O
         row1 = QtWidgets.QHBoxLayout()
         row1.setSpacing(4)
         row1.addWidget(QtWidgets.QLabel("Level:"))
         self.level_combo = QtWidgets.QComboBox()
-        self.level_combo.setMinimumWidth(165)
+        self.level_combo.setMinimumWidth(145)
         self.level_combo.currentIndexChanged.connect(self._on_level_selected)
         row1.addWidget(self.level_combo)
 
         row1.addWidget(QtWidgets.QLabel("Layer:"))
         self.layer_combo = QtWidgets.QComboBox()
-        self.layer_combo.setMinimumWidth(105)
+        self.layer_combo.setMinimumWidth(100)
         self.layer_combo.currentIndexChanged.connect(self._on_layer_selected)
         row1.addWidget(self.layer_combo)
+
+        self.btn_layers = QtWidgets.QPushButton("Layers")
+        self.btn_layers.setMenu(self._build_layers_menu())
+        row1.addWidget(self.btn_layers)
 
         row1.addWidget(QtWidgets.QLabel("Scale:"))
         self.scale_combo = QtWidgets.QComboBox()
@@ -71,10 +80,10 @@ class LevelEditorTab(QtWidgets.QWidget):
         row1.addWidget(btn_export)
         layout.addLayout(row1)
 
-        # Compact Row 2: Palette selector and display toggles
+        # Compact Row 2: Palette, display toggles, Undo/Redo buttons
         row2 = QtWidgets.QHBoxLayout()
         row2.setSpacing(6)
-        row2.addWidget(QtWidgets.QLabel("Palette:"))
+        row2.addWidget(QtWidgets.QLabel("Pal:"))
         self.palette_combo = QtWidgets.QComboBox()
         self.palette_combo.addItem("Auto (World)", -1)
         self.palette_combo.currentIndexChanged.connect(self._on_palette_mode_changed)
@@ -85,8 +94,9 @@ class LevelEditorTab(QtWidgets.QWidget):
         self.chk_bg.toggled.connect(self._on_view_options_changed)
         row2.addWidget(self.chk_bg)
 
-        self.chk_moving = QtWidgets.QCheckBox("Moving Groups")
+        self.chk_moving = QtWidgets.QCheckBox("Moving")
         self.chk_moving.setChecked(True)
+        self.chk_moving.setToolTip("Show moving_group overlays (opcode 22)")
         self.chk_moving.toggled.connect(self._on_view_options_changed)
         row2.addWidget(self.chk_moving)
 
@@ -95,12 +105,25 @@ class LevelEditorTab(QtWidgets.QWidget):
         self.chk_guides.toggled.connect(self._on_view_options_changed)
         row2.addWidget(self.chk_guides)
 
-        self.chk_ids = QtWidgets.QCheckBox("Tile IDs")
+        self.chk_ids = QtWidgets.QCheckBox("IDs")
         self.chk_ids.setChecked(False)
         self.chk_ids.toggled.connect(self._on_view_options_changed)
         row2.addWidget(self.chk_ids)
 
         row2.addStretch(1)
+
+        self.btn_undo = QtWidgets.QPushButton("Undo")
+        self.btn_undo.setToolTip("Undo (Ctrl+Z)")
+        self.btn_undo.setEnabled(False)
+        self.btn_undo.clicked.connect(self.undo)
+        row2.addWidget(self.btn_undo)
+
+        self.btn_redo = QtWidgets.QPushButton("Redo")
+        self.btn_redo.setToolTip("Redo (Ctrl+Y)")
+        self.btn_redo.setEnabled(False)
+        self.btn_redo.clicked.connect(self.redo)
+        row2.addWidget(self.btn_redo)
+
         layout.addLayout(row2)
 
         # 3-pane splitter tuned for >= 800x600
@@ -117,7 +140,8 @@ class LevelEditorTab(QtWidgets.QWidget):
         self.canvas = LevelCanvasWidget()
         self.canvas.cell_selected.connect(self._on_cell_selected)
         self.canvas.brick_picked.connect(self._on_brick_picked)
-        self.canvas.grid_modified.connect(self.modified.emit)
+        self.canvas.about_to_modify.connect(self._record_undo_state)
+        self.canvas.grid_modified.connect(self._on_canvas_grid_modified)
         scroll.setWidget(self.canvas)
         splitter.addWidget(scroll)
 
@@ -133,16 +157,69 @@ class LevelEditorTab(QtWidgets.QWidget):
         splitter.setSizes([205, 370, 205])
         layout.addWidget(splitter, 1)
 
+    def _build_layers_menu(self) -> QtWidgets.QMenu:
+        menu = QtWidgets.QMenu(self)
+
+        act_add_wave = QAction("Add Wave Layer", self)
+        act_add_wave.triggered.connect(lambda: self._add_layer("wave", with_waypoint=False))
+        menu.addAction(act_add_wave)
+
+        act_add_mov = QAction("Add Moving Layer", self)
+        act_add_mov.triggered.connect(lambda: self._add_layer("moving", with_waypoint=False))
+        menu.addAction(act_add_mov)
+
+        act_add_mov_wp = QAction("Add Moving Layer + Waypoint Path", self)
+        act_add_mov_wp.triggered.connect(lambda: self._add_layer("moving", with_waypoint=True))
+        menu.addAction(act_add_mov_wp)
+
+        menu.addSeparator()
+
+        act_dup_wave = QAction("Duplicate Current as Wave", self)
+        act_dup_wave.triggered.connect(lambda: self._duplicate_current_layer("wave"))
+        menu.addAction(act_dup_wave)
+
+        act_dup_mov = QAction("Duplicate Current as Moving", self)
+        act_dup_mov.triggered.connect(lambda: self._duplicate_current_layer("moving"))
+        menu.addAction(act_dup_mov)
+
+        menu.addSeparator()
+
+        self.act_layer_up = QAction("Move Layer Up", self)
+        self.act_layer_up.triggered.connect(lambda: self._move_current_layer(-1))
+        menu.addAction(self.act_layer_up)
+
+        self.act_layer_down = QAction("Move Layer Down", self)
+        self.act_layer_down.triggered.connect(lambda: self._move_current_layer(1))
+        menu.addAction(self.act_layer_down)
+
+        menu.addSeparator()
+
+        act_clear = QAction("Clear Current Layer", self)
+        act_clear.triggered.connect(self._clear_current_layer)
+        menu.addAction(act_clear)
+
+        self.act_layer_delete = QAction("Delete Current Layer", self)
+        self.act_layer_delete.triggered.connect(self._delete_current_layer)
+        menu.addAction(self.act_layer_delete)
+
+        return menu
+
     def load_data(
         self,
         jar_session: JarSession | None,
         level_model: LevelArchiveModel | None,
         resolver: BrickTilesetResolver | None,
     ) -> None:
+        same_model = (level_model is self._level_model) and (level_model is not None)
+        prev_level_idx = int(self.level_combo.currentData()) if (same_model and self.level_combo.count() > 0) else 0
+        prev_layer = self.layer_combo.currentData() if (same_model and self.layer_combo.count() > 0) else ("base", 0)
+
         self._jar_session = jar_session
         self._level_model = level_model
         self._resolver = resolver
         self._world_bg_cache.clear()
+        if not same_model:
+            self._histories.clear()
 
         self.palette_combo.blockSignals(True)
         self.palette_combo.clear()
@@ -161,9 +238,14 @@ class LevelEditorTab(QtWidgets.QWidget):
         self.level_combo.blockSignals(False)
 
         if self.level_combo.count() > 0:
-            self._on_level_selected(0)
+            target_idx = max(0, min(prev_level_idx, self.level_combo.count() - 1))
+            self.level_combo.blockSignals(True)
+            self.level_combo.setCurrentIndex(target_idx)
+            self.level_combo.blockSignals(False)
+            self._on_level_selected(target_idx, preferred_layer=prev_layer if same_model else ("base", 0))
         else:
             self.canvas.set_level_view([], [], {})
+            self._sync_history_buttons()
 
     def _attrs_map(self) -> dict[int, dict[str, int]]:
         if not self._level_model:
@@ -175,6 +257,243 @@ class LevelEditorTab(QtWidgets.QWidget):
             return None
         return self._level_model.levels[int(self.level_combo.currentData())]
 
+    def _current_history(self) -> SnapshotHistory | None:
+        lvl = self._current_level()
+        if lvl is None:
+            return None
+        idx = int(lvl["level_index"])
+        hist = self._histories.get(idx)
+        if hist is None:
+            hist = SnapshotHistory(max_steps=50)
+            self._histories[idx] = hist
+        return hist
+
+    def _capture_snapshot(self) -> dict[str, Any]:
+        lvl = self._current_level()
+        if lvl is None:
+            return {}
+        layer_data = self.layer_combo.currentData() if self.layer_combo.count() > 0 else ("base", 0)
+        return {
+            "base_grid": copy.deepcopy(lvl["base_grid"]),
+            "waves": copy.deepcopy(lvl.get("waves", [])),
+            "moving_layers": copy.deepcopy(lvl.get("moving_layers", [])),
+            "events": copy.deepcopy(lvl.get("events", [])),
+            "layer": layer_data,
+        }
+
+    def _apply_snapshot(self, snap: dict[str, Any]) -> None:
+        lvl = self._current_level()
+        if lvl is None or not snap:
+            return
+        lvl["base_grid"] = snap["base_grid"]
+        lvl["waves"] = snap["waves"]
+        lvl["moving_layers"] = snap["moving_layers"]
+        lvl["events"] = snap["events"]
+
+        self._rebuild_layer_combo(select_layer=snap.get("layer", ("base", 0)))
+        self.inspector_panel.update_events_list(lvl.get("events", []))
+        if self.canvas.selected_cell is not None:
+            self._on_cell_selected(*self.canvas.selected_cell)
+        self.modified.emit()
+        self._sync_history_buttons()
+
+    def _record_undo_state(self) -> None:
+        hist = self._current_history()
+        if hist is None:
+            return
+        hist.push(self._capture_snapshot())
+        self._sync_history_buttons()
+
+    def _sync_history_buttons(self) -> None:
+        can_u = self.can_undo()
+        can_r = self.can_redo()
+        self.btn_undo.setEnabled(can_u)
+        self.btn_redo.setEnabled(can_r)
+        self.history_changed.emit()
+
+    def can_undo(self) -> bool:
+        hist = self._current_history()
+        return hist.can_undo() if hist is not None else False
+
+    def can_redo(self) -> bool:
+        hist = self._current_history()
+        return hist.can_redo() if hist is not None else False
+
+    def undo(self) -> None:
+        hist = self._current_history()
+        if hist is None or not hist.can_undo():
+            return
+        prev = hist.undo(self._capture_snapshot())
+        if prev is not None:
+            self._apply_snapshot(prev)
+            self.status_message.emit("Undo level edit.")
+
+    def redo(self) -> None:
+        hist = self._current_history()
+        if hist is None or not hist.can_redo():
+            return
+        nxt = hist.redo(self._capture_snapshot())
+        if nxt is not None:
+            self._apply_snapshot(nxt)
+            self.status_message.emit("Redo level edit.")
+
+    # -------------------------------------------------------------------------
+    # Layer Management (Waves & Moving Layers)
+    # -------------------------------------------------------------------------
+    def _update_layer_menu_states(self) -> None:
+        lvl = self._current_level()
+        has_lvl = lvl is not None and self.layer_combo.count() > 0
+        self.btn_layers.setEnabled(has_lvl)
+        if not has_lvl:
+            return
+
+        kind, sub_idx = self.layer_combo.currentData()
+        self.act_layer_delete.setEnabled(kind != "base")
+        if kind == "wave":
+            total = len(lvl.get("waves", []))
+            self.act_layer_up.setEnabled(sub_idx > 0)
+            self.act_layer_down.setEnabled(sub_idx < total - 1)
+        elif kind == "moving":
+            total = len(lvl.get("moving_layers", []))
+            self.act_layer_up.setEnabled(sub_idx > 0)
+            self.act_layer_down.setEnabled(sub_idx < total - 1)
+        else:
+            self.act_layer_up.setEnabled(False)
+            self.act_layer_down.setEnabled(False)
+
+    def _rebuild_layer_combo(self, select_layer: tuple[str, int] = ("base", 0)) -> None:
+        lvl = self._current_level()
+        if lvl is None:
+            return
+
+        self.layer_combo.blockSignals(True)
+        self.layer_combo.clear()
+        self.layer_combo.addItem("Base Grid", ("base", 0))
+        for w_idx in range(len(lvl.get("waves", []))):
+            self.layer_combo.addItem(f"Wave {w_idx + 1}", ("wave", w_idx))
+        for m_idx in range(len(lvl.get("moving_layers", []))):
+            self.layer_combo.addItem(f"Moving {m_idx + 1}", ("moving", m_idx))
+
+        target_combo_idx = 0
+        for i in range(self.layer_combo.count()):
+            if self.layer_combo.itemData(i) == select_layer:
+                target_combo_idx = i
+                break
+        self.layer_combo.setCurrentIndex(target_combo_idx)
+        self.layer_combo.blockSignals(False)
+
+        self._on_layer_selected(target_combo_idx)
+
+    def _add_layer(self, kind: str, with_waypoint: bool = False) -> None:
+        lvl = self._current_level()
+        if lvl is None:
+            return
+        key = "waves" if kind == "wave" else "moving_layers"
+        layers = lvl.setdefault(key, [])
+        if len(layers) >= 255:
+            QtWidgets.QMessageBox.warning(self, "Layer Limit", "Maximum of 255 layers reached.")
+            return
+
+        self._record_undo_state()
+        w, h = int(lvl["width"]), int(lvl["height"])
+        layers.append([[0 for _ in range(w)] for _ in range(h)])
+        new_sub_idx = len(layers) - 1
+
+        if kind == "moving" and with_waypoint:
+            events = lvl.setdefault("events", [])
+            insert_at = next((i for i, e in enumerate(events) if e.get("type") == "raw_tail"), len(events))
+            events.insert(insert_at, default_event_for_type("waypoint_path"))
+            self.inspector_panel.update_events_list(events, select_row=insert_at)
+
+        self._rebuild_layer_combo(select_layer=(kind, new_sub_idx))
+        self.modified.emit()
+        lbl = f"Wave {new_sub_idx + 1}" if kind == "wave" else f"Moving {new_sub_idx + 1}"
+        extra = " + default waypoint_path" if (kind == "moving" and with_waypoint) else ""
+        self.status_message.emit(f"Added {lbl}{extra} to Level {lvl['level_index']:02d}.")
+
+    def _duplicate_current_layer(self, target_kind: str) -> None:
+        lvl = self._current_level()
+        if lvl is None or self.layer_combo.count() == 0:
+            return
+        key = "waves" if target_kind == "wave" else "moving_layers"
+        layers = lvl.setdefault(key, [])
+        if len(layers) >= 255:
+            QtWidgets.QMessageBox.warning(self, "Layer Limit", "Maximum of 255 layers reached.")
+            return
+
+        self._record_undo_state()
+        layers.append(copy.deepcopy(self.canvas.grid))
+        new_sub_idx = len(layers) - 1
+        self._rebuild_layer_combo(select_layer=(target_kind, new_sub_idx))
+        self.modified.emit()
+        lbl = f"Wave {new_sub_idx + 1}" if target_kind == "wave" else f"Moving {new_sub_idx + 1}"
+        self.status_message.emit(f"Duplicated current layer as {lbl}.")
+
+    def _move_current_layer(self, delta: int) -> None:
+        lvl = self._current_level()
+        if lvl is None or self.layer_combo.count() == 0:
+            return
+        kind, sub_idx = self.layer_combo.currentData()
+        if kind not in ("wave", "moving"):
+            return
+        key = "waves" if kind == "wave" else "moving_layers"
+        layers = lvl.get(key, [])
+        new_idx = sub_idx + delta
+        if not (0 <= new_idx < len(layers)):
+            return
+
+        self._record_undo_state()
+        layers[sub_idx], layers[new_idx] = layers[new_idx], layers[sub_idx]
+        self._rebuild_layer_combo(select_layer=(kind, new_idx))
+        self.modified.emit()
+        self.status_message.emit(f"Moved layer to position {new_idx + 1}.")
+
+    def _clear_current_layer(self) -> None:
+        lvl = self._current_level()
+        if lvl is None or not self.canvas.grid:
+            return
+        if not any(cell != 0 for row in self.canvas.grid for cell in row):
+            return
+
+        self._record_undo_state()
+        for r in range(len(self.canvas.grid)):
+            for c in range(len(self.canvas.grid[r])):
+                self.canvas.grid[r][c] = 0
+        self.canvas.update()
+        if self.canvas.selected_cell is not None:
+            self._on_cell_selected(*self.canvas.selected_cell)
+        self.modified.emit()
+        self.status_message.emit(f"Cleared '{self.layer_combo.currentText()}'.")
+
+    def _delete_current_layer(self) -> None:
+        lvl = self._current_level()
+        if lvl is None or self.layer_combo.count() == 0:
+            return
+        kind, sub_idx = self.layer_combo.currentData()
+        if kind == "base":
+            QtWidgets.QMessageBox.information(self, "Base Grid", "Base Grid cannot be deleted. Use Clear instead.")
+            return
+
+        key = "waves" if kind == "wave" else "moving_layers"
+        layers = lvl.get(key, [])
+        if not (0 <= sub_idx < len(layers)):
+            return
+
+        self._record_undo_state()
+        removed_name = self.layer_combo.currentText()
+        layers.pop(sub_idx)
+        if layers:
+            next_layer = (kind, min(sub_idx, len(layers) - 1))
+        else:
+            next_layer = ("base", 0)
+
+        self._rebuild_layer_combo(select_layer=next_layer)
+        self.modified.emit()
+        self.status_message.emit(f"Deleted '{removed_name}'.")
+
+    # -------------------------------------------------------------------------
+    # Overlays & Rendering
+    # -------------------------------------------------------------------------
     def _max_subgrid_index(self) -> int:
         if self._level_model is None:
             return 18
@@ -208,7 +527,6 @@ class LevelEditorTab(QtWidgets.QWidget):
         return pm
 
     def _build_moving_group_overlays(self, lvl: dict[str, Any]) -> list[tuple[float, float, int, int, int]]:
-        """Resolve opcode 22 moving_group sub-grids from in-memory moving_subgrids (/l[68 + params[3]])."""
         if self._level_model is None or self._resolver is None:
             return []
 
@@ -283,7 +601,6 @@ class LevelEditorTab(QtWidgets.QWidget):
         return overlays
 
     def refresh_moving_overlays(self) -> None:
-        """Refresh moving_group overlays on the canvas after a sub-grid is edited."""
         lvl = self._current_level()
         if lvl is None:
             return
@@ -292,7 +609,6 @@ class LevelEditorTab(QtWidgets.QWidget):
         self.canvas.update()
 
     def refresh_backgrounds(self) -> None:
-        """Clear cached world background PNGs and redraw the active level."""
         self._world_bg_cache.clear()
         lvl = self._current_level()
         if lvl is None:
@@ -312,22 +628,14 @@ class LevelEditorTab(QtWidgets.QWidget):
         self.inspector_panel.update_events_list(events, select_row=select_row)
         self.canvas.update()
 
-    def _on_level_selected(self, _: int) -> None:
+    def _on_level_selected(self, _: int, preferred_layer: tuple[str, int] = ("base", 0)) -> None:
         lvl = self._current_level()
         if lvl is None:
             return
 
-        self.layer_combo.blockSignals(True)
-        self.layer_combo.clear()
-        self.layer_combo.addItem("Base Grid", ("base", 0))
-        for w_idx in range(len(lvl.get("waves", []))):
-            self.layer_combo.addItem(f"Wave {w_idx + 1}", ("wave", w_idx))
-        for m_idx in range(len(lvl.get("moving_layers", []))):
-            self.layer_combo.addItem(f"Moving {m_idx + 1}", ("moving", m_idx))
-        self.layer_combo.blockSignals(False)
-
-        self._on_layer_selected(0)
+        self._rebuild_layer_combo(select_layer=preferred_layer)
         self.inspector_panel.update_events_list(lvl.get("events", []))
+        self._sync_history_buttons()
 
     def _on_layer_selected(self, _: int) -> None:
         lvl = self._current_level()
@@ -358,6 +666,14 @@ class LevelEditorTab(QtWidgets.QWidget):
             palette_idx=pal_idx,
             moving_overlays=overlays,
         )
+        self._update_layer_menu_states()
+        if self.canvas.selected_cell is not None:
+            self._on_cell_selected(*self.canvas.selected_cell)
+
+    def _on_canvas_grid_modified(self) -> None:
+        if self.canvas.selected_cell is not None:
+            self._on_cell_selected(*self.canvas.selected_cell)
+        self.modified.emit()
 
     def _on_scale_changed(self, _: int) -> None:
         self.canvas.set_scale(int(self.scale_combo.currentData()))
@@ -380,7 +696,7 @@ class LevelEditorTab(QtWidgets.QWidget):
 
     def _on_cell_selected(self, col: int, row: int) -> None:
         lvl = self._current_level()
-        if lvl is None:
+        if lvl is None or not self.canvas.grid:
             return
         raw_val = self.canvas.grid[row][col]
         covered = self.canvas.find_brick_covering(col, row)
@@ -395,6 +711,9 @@ class LevelEditorTab(QtWidgets.QWidget):
         if self.canvas.selected_cell is None:
             return
         col, row = self.canvas.selected_cell
+        if self.canvas.grid[row][col] == value:
+            return
+        self._record_undo_state()
         self.canvas.grid[row][col] = value
         self.canvas.update()
         self.modified.emit()
@@ -404,6 +723,7 @@ class LevelEditorTab(QtWidgets.QWidget):
         if lvl is None or self.canvas.selected_cell is None:
             return
 
+        self._record_undo_state()
         col, row = self.canvas.selected_cell
         events: list[dict[str, Any]] = [
             ev
@@ -423,7 +743,6 @@ class LevelEditorTab(QtWidgets.QWidget):
                 "unk1": 7,
                 "unk2": 0,
             }
-            # Insert before any raw_tail entry so opcode stream stays valid
             insert_at = next((i for i, e in enumerate(events) if e.get("type") == "raw_tail"), len(events))
             events.insert(insert_at, new_ev)
 
@@ -442,6 +761,7 @@ class LevelEditorTab(QtWidgets.QWidget):
         if res != QtWidgets.QDialog.Accepted:
             return
 
+        self._record_undo_state()
         new_ev = dlg.get_event()
         events = lvl.setdefault("events", [])
         if new_ev.get("type") == "raw_tail":
@@ -474,6 +794,7 @@ class LevelEditorTab(QtWidgets.QWidget):
         if res != QtWidgets.QDialog.Accepted:
             return
 
+        self._record_undo_state()
         events[row] = dlg.get_event()
         self._refresh_canvas_events(select_row=row)
         self.modified.emit()
@@ -487,6 +808,7 @@ class LevelEditorTab(QtWidgets.QWidget):
         if not (0 <= row < len(events)):
             return
 
+        self._record_undo_state()
         removed = events.pop(row)
         next_sel = min(row, len(events) - 1)
         self._refresh_canvas_events(select_row=next_sel)
@@ -535,6 +857,7 @@ class LevelEditorTab(QtWidgets.QWidget):
             if len(imported["base_grid"]) != height or any(len(r) != width for r in imported["base_grid"]):
                 raise ValueError("Imported 'base_grid' dimensions do not match 'width' and 'height'.")
 
+            self._record_undo_state()
             target_idx = int(lvl["level_index"])
             updated = copy.deepcopy(imported)
             updated["level_index"] = target_idx

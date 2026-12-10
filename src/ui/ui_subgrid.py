@@ -10,15 +10,16 @@ from Qt import QtCore, QtWidgets
 from src.level_codec import EXTRA_MODE_NAMES, MOVING_SUBGRID_START, LevelArchiveModel
 from src.sprite_loader import BrickTilesetResolver
 from src.ui.event_editor import EventEditorDialog
-from src.ui.level_canvas import LevelCanvasWidget, fallback_color_for_tile
+from src.ui.level_canvas import LevelCanvasWidget, SnapshotHistory, fallback_color_for_tile
 from src.ui.level_inspector import LevelInspectorPanel
 from src.ui.level_palette import LevelPalettePanel
 
 
 class MovingSubgridTab(QtWidgets.QWidget):
-    """Editor for opcode 22 moving_group sub-grids (/l[68..86]) and extra game modes (/l[87..90])."""
+    """Editor for moving_group sub-grids (/l[68..86]) and extra modes (/l[87..90]) with Undo/Redo."""
 
     subgrid_modified = QtCore.Signal()
+    history_changed = QtCore.Signal()
     status_message = QtCore.Signal(str)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
@@ -26,6 +27,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
         self._level_model: LevelArchiveModel | None = None
         self._resolver: BrickTilesetResolver | None = None
         self._usage_map: dict[int, list[int]] = {}
+        self._histories: dict[tuple[str, int], SnapshotHistory] = {}
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -33,13 +35,13 @@ class MovingSubgridTab(QtWidgets.QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
 
-        # Row 1: Entry selector (Sub-Grids + Extra Modes), Scale, JSON I/O
+        # Row 1: Entry selector, Scale, JSON I/O
         row1 = QtWidgets.QHBoxLayout()
         row1.setSpacing(4)
 
         row1.addWidget(QtWidgets.QLabel("Grid:"))
         self.subgrid_combo = QtWidgets.QComboBox()
-        self.subgrid_combo.setMinimumWidth(240)
+        self.subgrid_combo.setMinimumWidth(235)
         self.subgrid_combo.currentIndexChanged.connect(self._on_entry_selected)
         row1.addWidget(self.subgrid_combo)
 
@@ -47,7 +49,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
         self.scale_combo = QtWidgets.QComboBox()
         for factor in (1, 2, 3, 4, 5, 6):
             self.scale_combo.addItem(f"{factor}x", factor)
-        self.scale_combo.setCurrentIndex(1)  # 2x default
+        self.scale_combo.setCurrentIndex(1)
         self.scale_combo.currentIndexChanged.connect(self._on_scale_changed)
         row1.addWidget(self.scale_combo)
 
@@ -62,7 +64,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
         row1.addWidget(btn_export)
         layout.addLayout(row1)
 
-        # Row 2: Resize controls (up to 255 rows for Survival/Duel pools), Palette, Tile IDs, usage info
+        # Row 2: Resize, Palette, IDs, Clear, Undo/Redo
         row2 = QtWidgets.QHBoxLayout()
         row2.setSpacing(4)
 
@@ -82,6 +84,10 @@ class MovingSubgridTab(QtWidgets.QWidget):
         btn_resize.clicked.connect(self._on_resize_entry)
         row2.addWidget(btn_resize)
 
+        btn_clear = QtWidgets.QPushButton("Clear")
+        btn_clear.clicked.connect(self._on_clear_entry)
+        row2.addWidget(btn_clear)
+
         row2.addWidget(QtWidgets.QLabel("Pal:"))
         self.palette_combo = QtWidgets.QComboBox()
         self.palette_combo.currentIndexChanged.connect(self._on_palette_changed)
@@ -94,9 +100,21 @@ class MovingSubgridTab(QtWidgets.QWidget):
 
         self.lbl_usage = QtWidgets.QLabel("")
         row2.addWidget(self.lbl_usage, 1)
+
+        self.btn_undo = QtWidgets.QPushButton("Undo")
+        self.btn_undo.setToolTip("Undo (Ctrl+Z)")
+        self.btn_undo.setEnabled(False)
+        self.btn_undo.clicked.connect(self.undo)
+        row2.addWidget(self.btn_undo)
+
+        self.btn_redo = QtWidgets.QPushButton("Redo")
+        self.btn_redo.setToolTip("Redo (Ctrl+Y)")
+        self.btn_redo.setEnabled(False)
+        self.btn_redo.clicked.connect(self.redo)
+        row2.addWidget(self.btn_redo)
+
         layout.addLayout(row2)
 
-        # Main 3-pane splitter (compact for >= 800x600)
         splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
 
         self.palette_panel = LevelPalettePanel()
@@ -115,6 +133,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
         self.canvas.show_event_guides = False
         self.canvas.cell_selected.connect(self._on_cell_selected)
         self.canvas.brick_picked.connect(self._on_brick_picked)
+        self.canvas.about_to_modify.connect(self._record_undo_state)
         self.canvas.grid_modified.connect(self._on_grid_modified)
         scroll.setWidget(self.canvas)
         splitter.addWidget(scroll)
@@ -153,9 +172,12 @@ class MovingSubgridTab(QtWidgets.QWidget):
         level_model: LevelArchiveModel | None,
         resolver: BrickTilesetResolver | None,
     ) -> None:
+        same_model = (level_model is self._level_model) and (level_model is not None)
         self._level_model = level_model
         self._resolver = resolver
         self._usage_map = self._compute_usage_map()
+        if not same_model:
+            self._histories.clear()
 
         self.palette_combo.blockSignals(True)
         self.palette_combo.clear()
@@ -164,13 +186,87 @@ class MovingSubgridTab(QtWidgets.QWidget):
             self.palette_combo.addItem(f"{p_idx}", p_idx)
         self.palette_combo.blockSignals(False)
 
-        self._refresh_combo(keep_selected=False)
+        self._refresh_combo(keep_selected=same_model)
 
     def refresh_usage(self) -> None:
         if self._level_model is None:
             return
         self._usage_map = self._compute_usage_map()
         self._refresh_combo(keep_selected=True)
+
+    def _current_history(self) -> SnapshotHistory | None:
+        cur = self._current_entry()
+        if cur is None:
+            return None
+        key = (cur[0], cur[1])
+        hist = self._histories.get(key)
+        if hist is None:
+            hist = SnapshotHistory(max_steps=50)
+            self._histories[key] = hist
+        return hist
+
+    def _capture_snapshot(self) -> dict[str, Any]:
+        cur = self._current_entry()
+        if cur is None:
+            return {}
+        _, _, data = cur
+        return {
+            "width": int(data["width"]),
+            "height": int(data["height"]),
+            "grid": copy.deepcopy(data["grid"]),
+            "events": copy.deepcopy(data.get("events", [])),
+        }
+
+    def _apply_snapshot(self, snap: dict[str, Any]) -> None:
+        cur = self._current_entry()
+        if cur is None or not snap:
+            return
+        _, _, data = cur
+        data["width"] = snap["width"]
+        data["height"] = snap["height"]
+        data["grid"] = snap["grid"]
+        data["events"] = snap["events"]
+        self._refresh_combo(keep_selected=True)
+        self.subgrid_modified.emit()
+        self._sync_history_buttons()
+
+    def _record_undo_state(self) -> None:
+        hist = self._current_history()
+        if hist is None:
+            return
+        hist.push(self._capture_snapshot())
+        self._sync_history_buttons()
+
+    def _sync_history_buttons(self) -> None:
+        self.btn_undo.setEnabled(self.can_undo())
+        self.btn_redo.setEnabled(self.can_redo())
+        self.history_changed.emit()
+
+    def can_undo(self) -> bool:
+        hist = self._current_history()
+        return hist.can_undo() if hist is not None else False
+
+    def can_redo(self) -> bool:
+        hist = self._current_history()
+        return hist.can_redo() if hist is not None else False
+
+    def undo(self) -> None:
+        hist = self._current_history()
+        if hist is None or not hist.can_undo():
+            return
+        prev = hist.undo(self._capture_snapshot())
+        if prev is not None:
+            self._apply_snapshot(prev)
+            self.status_message.emit("Undo sub-grid edit.")
+
+    def redo(self) -> None:
+        hist = self._current_history()
+        if hist is None or not hist.can_redo():
+            return
+        nxt = hist.redo(self._capture_snapshot())
+        if nxt is not None:
+            self._apply_snapshot(nxt)
+            self.status_message.emit("Redo sub-grid edit.")
 
     def _refresh_combo(self, keep_selected: bool) -> None:
         prev_key = self.subgrid_combo.currentData() if (keep_selected and self.subgrid_combo.count() > 0) else None
@@ -180,7 +276,6 @@ class MovingSubgridTab(QtWidgets.QWidget):
         select_idx = 0
 
         if self._level_model is not None:
-            # 1. Moving group sub-grids (/l[68..86])
             for sub_id in sorted(self._level_model.moving_subgrids.keys()):
                 sub = self._level_model.moving_subgrids[sub_id]
                 arch_idx = MOVING_SUBGRID_START + sub_id
@@ -192,7 +287,6 @@ class MovingSubgridTab(QtWidgets.QWidget):
                 if prev_key == key:
                     select_idx = self.subgrid_combo.count() - 1
 
-            # 2. Extra game mode grids (/l[87..90])
             for entry_idx in sorted(self._level_model.extra_modes.keys()):
                 mode = self._level_model.extra_modes[entry_idx]
                 short_name = EXTRA_MODE_NAMES.get(entry_idx, f"Mode {entry_idx}")
@@ -210,6 +304,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
         else:
             self.lbl_usage.setText("No sub-grids or extra modes found.")
             self.canvas.set_level_view([], [], {})
+            self._sync_history_buttons()
 
     def _attrs_map(self) -> dict[int, dict[str, int]]:
         if not self._level_model:
@@ -243,20 +338,17 @@ class MovingSubgridTab(QtWidgets.QWidget):
                 lvls_str = ", ".join(f"L{n:02d}" for n in used_by[:5])
                 if len(used_by) > 5:
                     lvls_str += f" (+{len(used_by) - 5})"
-                self.lbl_usage.setText(f"Used in: {lvls_str}")
+                self.lbl_usage.setText(f"Used: {lvls_str}")
             else:
-                self.lbl_usage.setText("Unused in campaign")
+                self.lbl_usage.setText("Unused")
         else:
-            if key_id == 87:
-                self.lbl_usage.setText("3-row random strips + speed_config")
-            elif key_id == 88:
-                self.lbl_usage.setText("6-row paired strips (top/bottom)")
-            elif key_id == 89:
-                self.lbl_usage.setText("3-row center duel strips")
-            elif key_id == 90:
-                self.lbl_usage.setText("1-row pool + rush_config")
-            else:
-                self.lbl_usage.setText(f"Extra mode /l[{key_id}]")
+            hints = {
+                87: "3-row strips + speed_config",
+                88: "6-row paired strips",
+                89: "3-row center strips",
+                90: "1-row pool + rush_config",
+            }
+            self.lbl_usage.setText(hints.get(key_id, f"Mode /l[{key_id}]"))
 
         self.spin_grid_w.setValue(int(data["width"]))
         self.spin_grid_h.setValue(int(data["height"]))
@@ -274,6 +366,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
             moving_overlays=[],
         )
         self.inspector_panel.update_events_list(data.get("events", []))
+        self._sync_history_buttons()
 
     def _on_palette_changed(self, _: int) -> None:
         self._on_entry_selected(self.subgrid_combo.currentIndex())
@@ -292,7 +385,20 @@ class MovingSubgridTab(QtWidgets.QWidget):
         self.palette_panel.select_brick(tile_id, preferred_w=span_w, preferred_h=span_h)
 
     def _on_grid_modified(self) -> None:
+        if self.canvas.selected_cell is not None:
+            self._on_cell_selected(*self.canvas.selected_cell)
         self.subgrid_modified.emit()
+
+    def _on_clear_entry(self) -> None:
+        if not self.canvas.grid or not any(cell != 0 for row in self.canvas.grid for cell in row):
+            return
+        self._record_undo_state()
+        for r in range(len(self.canvas.grid)):
+            for c in range(len(self.canvas.grid[r])):
+                self.canvas.grid[r][c] = 0
+        self.canvas.update()
+        self.subgrid_modified.emit()
+        self.status_message.emit("Cleared current sub-grid.")
 
     def _on_resize_entry(self) -> None:
         cur = self._current_entry()
@@ -306,6 +412,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
         if new_w == old_w and new_h == old_h:
             return
 
+        self._record_undo_state()
         old_grid = data["grid"]
         new_grid = [[0 for _ in range(new_w)] for _ in range(new_h)]
         for r in range(min(old_h, new_h)):
@@ -323,7 +430,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
 
     def _on_cell_selected(self, col: int, row: int) -> None:
         cur = self._current_entry()
-        if cur is None:
+        if cur is None or not self.canvas.grid:
             return
         _, _, data = cur
         raw_val = self.canvas.grid[row][col]
@@ -339,6 +446,9 @@ class MovingSubgridTab(QtWidgets.QWidget):
         if self.canvas.selected_cell is None:
             return
         col, row = self.canvas.selected_cell
+        if self.canvas.grid[row][col] == value:
+            return
+        self._record_undo_state()
         self.canvas.grid[row][col] = value
         self.canvas.update()
         self.subgrid_modified.emit()
@@ -357,6 +467,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
         cur = self._current_entry()
         if cur is None or self.canvas.selected_cell is None:
             return
+        self._record_undo_state()
         _, _, data = cur
         col, row = self.canvas.selected_cell
         events: list[dict[str, Any]] = [
@@ -396,6 +507,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
         if res != QtWidgets.QDialog.Accepted:
             return
 
+        self._record_undo_state()
         new_ev = dlg.get_event()
         events = data.setdefault("events", [])
         if new_ev.get("type") == "raw_tail":
@@ -423,6 +535,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
         if res != QtWidgets.QDialog.Accepted:
             return
 
+        self._record_undo_state()
         events[row] = dlg.get_event()
         self._refresh_entry_events(select_row=row)
         self.subgrid_modified.emit()
@@ -436,6 +549,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
         if not (0 <= row < len(events)):
             return
 
+        self._record_undo_state()
         events.pop(row)
         self._refresh_entry_events(select_row=min(row, len(events) - 1))
         self.subgrid_modified.emit()
@@ -484,6 +598,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
             if height <= 0 or width <= 0 or len(grid) != height or any(len(r) != width for r in grid):
                 raise ValueError("Imported 'grid' dimensions do not match 'width' and 'height'.")
 
+            self._record_undo_state()
             updated = copy.deepcopy(imported)
             updated["width"] = width
             updated["height"] = height

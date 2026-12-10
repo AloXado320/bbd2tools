@@ -62,6 +62,23 @@ class MainWindow(QtWidgets.QMainWindow):
         exit_act.triggered.connect(self.close)
         file_menu.addAction(exit_act)
 
+        edit_menu = menu_bar.addMenu("&Edit")
+
+        self.undo_act = QAction("&Undo", self)
+        self.undo_act.setShortcut("Ctrl+Z")
+        self.undo_act.setEnabled(False)
+        self.undo_act.triggered.connect(self.action_undo)
+        edit_menu.addAction(self.undo_act)
+
+        self.redo_act = QAction("&Redo", self)
+        self.redo_act.setShortcuts([
+            QtGui.QKeySequence("Ctrl+Y"),
+            QtGui.QKeySequence("Ctrl+Shift+Z"),
+        ])
+        self.redo_act.setEnabled(False)
+        self.redo_act.triggered.connect(self.action_redo)
+        edit_menu.addAction(self.redo_act)
+
         tools_menu = menu_bar.addMenu("&Tools")
 
         font_map_act = QAction("&Font Glyph Map (/d1[15])...", self)
@@ -71,15 +88,18 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_ui(self) -> None:
         self.tabs = QtWidgets.QTabWidget()
+        self.tabs.currentChanged.connect(self._update_undo_redo_actions)
         self.setCentralWidget(self.tabs)
 
         self.level_tab = LevelEditorTab()
         self.level_tab.modified.connect(self._on_level_modified)
+        self.level_tab.history_changed.connect(self._update_undo_redo_actions)
         self.level_tab.status_message.connect(self.statusBar().showMessage)
         self.tabs.addTab(self.level_tab, "Levels")
 
         self.subgrid_tab = MovingSubgridTab()
         self.subgrid_tab.subgrid_modified.connect(self._on_subgrid_modified)
+        self.subgrid_tab.history_changed.connect(self._update_undo_redo_actions)
         self.subgrid_tab.status_message.connect(self.statusBar().showMessage)
         self.tabs.addTab(self.subgrid_tab, "Sub-Grids")
 
@@ -110,6 +130,40 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs.addTab(self.archive_tab, "Archives")
 
         self.statusBar().showMessage("Ready. Use File -> Open JAR... to load a game JAR.")
+
+    def _update_undo_redo_actions(self, *_: object) -> None:
+        cur = self.tabs.currentWidget()
+        if cur is self.level_tab:
+            self.undo_act.setEnabled(self.level_tab.can_undo())
+            self.redo_act.setEnabled(self.level_tab.can_redo())
+        elif cur is self.subgrid_tab:
+            self.undo_act.setEnabled(self.subgrid_tab.can_undo())
+            self.redo_act.setEnabled(self.subgrid_tab.can_redo())
+        else:
+            self.undo_act.setEnabled(False)
+            self.redo_act.setEnabled(False)
+
+    def action_undo(self) -> None:
+        fw = QtWidgets.QApplication.focusWidget()
+        if isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QPlainTextEdit, QtWidgets.QTextEdit)):
+            fw.undo()
+            return
+        cur = self.tabs.currentWidget()
+        if cur is self.level_tab:
+            self.level_tab.undo()
+        elif cur is self.subgrid_tab:
+            self.subgrid_tab.undo()
+
+    def action_redo(self) -> None:
+        fw = QtWidgets.QApplication.focusWidget()
+        if isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QPlainTextEdit, QtWidgets.QTextEdit)):
+            fw.redo()
+            return
+        cur = self.tabs.currentWidget()
+        if cur is self.level_tab:
+            self.level_tab.redo()
+        elif cur is self.subgrid_tab:
+            self.subgrid_tab.redo()
 
     def action_open_font_map(self) -> None:
         if self.font_dialog is None:
@@ -168,6 +222,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _reload_level_tabs(self) -> None:
         self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
         self.subgrid_tab.load_data(self.level_model, self.tileset_resolver)
+        self._update_undo_redo_actions()
 
     def _on_sprite_modified(self, archive_name: str, _: int, __: bytes) -> None:
         self.dirty = True

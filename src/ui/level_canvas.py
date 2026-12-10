@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from Qt import QtCore, QtGui, QtWidgets
@@ -27,6 +28,43 @@ MATERIAL_COLORS: dict[int, QtGui.QColor] = {
 }
 
 
+class SnapshotHistory:
+    """Lightweight deep-copy Undo/Redo stack for level and sub-grid editing."""
+
+    def __init__(self, max_steps: int = 50) -> None:
+        self._max_steps = max(1, max_steps)
+        self._undo: list[dict[str, Any]] = []
+        self._redo: list[dict[str, Any]] = []
+
+    def clear(self) -> None:
+        self._undo.clear()
+        self._redo.clear()
+
+    def push(self, state: dict[str, Any]) -> None:
+        self._undo.append(copy.deepcopy(state))
+        if len(self._undo) > self._max_steps:
+            del self._undo[0]
+        self._redo.clear()
+
+    def can_undo(self) -> bool:
+        return bool(self._undo)
+
+    def can_redo(self) -> bool:
+        return bool(self._redo)
+
+    def undo(self, current_state: dict[str, Any]) -> dict[str, Any] | None:
+        if not self._undo:
+            return None
+        self._redo.append(copy.deepcopy(current_state))
+        return copy.deepcopy(self._undo.pop())
+
+    def redo(self, current_state: dict[str, Any]) -> dict[str, Any] | None:
+        if not self._redo:
+            return None
+        self._undo.append(copy.deepcopy(current_state))
+        return copy.deepcopy(self._redo.pop())
+
+
 def fallback_color_for_tile(tile_id: int, attrs_map: dict[int, dict[str, int]]) -> QtGui.QColor:
     if tile_id <= 0:
         return QtGui.QColor("#1E222A")
@@ -50,10 +88,11 @@ def _event_xy(event) -> tuple[int, int]:
 
 
 class LevelCanvasWidget(QtWidgets.QWidget):
-    """Interactive level grid canvas (1x default scale, multi-cell stamping, event guides)."""
+    """Interactive level grid canvas (1x default scale, multi-cell stamping, event guides, undo hooks)."""
 
     cell_selected = QtCore.Signal(int, int)
     brick_picked = QtCore.Signal(int, int, int)
+    about_to_modify = QtCore.Signal()
     grid_modified = QtCore.Signal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
@@ -79,6 +118,7 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         self.hover_cell: tuple[int, int] | None = None
         self._painting: bool = False
         self._erase_mode: bool = False
+        self._stroke_recorded: bool = False
         self._last_stamp_rect: tuple[int, int, int, int] | None = None
         self.setMouseTracking(True)
 
@@ -122,6 +162,10 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         self.active_palette = palette_idx
         self.moving_overlays = moving_overlays if moving_overlays is not None else []
         self._last_stamp_rect = None
+        if self.selected_cell is not None:
+            sc, sr = self.selected_cell
+            if not (self.grid and 0 <= sr < len(self.grid) and 0 <= sc < len(self.grid[0])):
+                self.selected_cell = None
         self._update_canvas_size()
         self.update()
 
@@ -149,8 +193,13 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         r = max(0, min(row, max(0, height - self.stamp_h)))
         return c, r
 
-    def _clear_overlapping_bricks(self, x0: int, y0: int, w: int, h: int) -> bool:
-        changed = False
+    def _notify_before_mutate(self) -> None:
+        if not self._stroke_recorded:
+            self._stroke_recorded = True
+            self.about_to_modify.emit()
+
+    def _collect_overlap_clear_cells(self, x0: int, y0: int, w: int, h: int) -> set[tuple[int, int]]:
+        cells: set[tuple[int, int]] = set()
         height = len(self.grid)
         width = len(self.grid[0])
 
@@ -162,21 +211,24 @@ class LevelCanvasWidget(QtWidgets.QWidget):
                 for ry in range(b_row, min(height, b_row + b_h)):
                     for cx in range(b_col, min(width, b_col + b_w)):
                         if self.grid[ry][cx] != 0:
-                            self.grid[ry][cx] = 0
-                            changed = True
+                            cells.add((cx, ry))
 
         for ry in range(max(0, y0), min(height, y0 + h)):
             for cx in range(max(0, x0), min(width, x0 + w)):
                 if self.grid[ry][cx] != 0:
-                    self.grid[ry][cx] = 0
-                    changed = True
+                    cells.add((cx, ry))
 
-        return changed
+        return cells
 
     def _apply_erase(self, col: int, row: int) -> None:
-        if self._clear_overlapping_bricks(col, row, 1, 1):
-            self.grid_modified.emit()
-            self.update()
+        to_clear = self._collect_overlap_clear_cells(col, row, 1, 1)
+        if not to_clear:
+            return
+        self._notify_before_mutate()
+        for cx, ry in to_clear:
+            self.grid[ry][cx] = 0
+        self.grid_modified.emit()
+        self.update()
 
     def _apply_stamp(self, col: int, row: int) -> None:
         if self.active_tile_id <= 0:
@@ -198,18 +250,23 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         if ox + sw > width or oy + sh > height:
             return
 
-        changed = self._clear_overlapping_bricks(ox, oy, sw, sh)
+        desired: dict[tuple[int, int], int] = {
+            (cx, ry): 0 for (cx, ry) in self._collect_overlap_clear_cells(ox, oy, sw, sh)
+        }
         for dy in range(sh):
             for dx in range(sw):
-                val = stamp_mat[dy][dx]
-                if self.grid[oy + dy][ox + dx] != val:
-                    self.grid[oy + dy][ox + dx] = val
-                    changed = True
+                desired[(ox + dx, oy + dy)] = stamp_mat[dy][dx]
 
+        changes = [(cx, ry, val) for (cx, ry), val in desired.items() if self.grid[ry][cx] != val]
         self._last_stamp_rect = (ox, oy, sw, sh)
-        if changed:
-            self.grid_modified.emit()
-            self.update()
+        if not changes:
+            return
+
+        self._notify_before_mutate()
+        for cx, ry, val in changes:
+            self.grid[ry][cx] = val
+        self.grid_modified.emit()
+        self.update()
 
     def mousePressEvent(self, event) -> None:
         mx, my = _event_xy(event)
@@ -224,11 +281,13 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         if event.button() == QtCore.Qt.LeftButton:
             self._painting = True
             self._erase_mode = False
+            self._stroke_recorded = False
             self._last_stamp_rect = None
             self._apply_stamp(col, row)
         elif event.button() == QtCore.Qt.RightButton:
             self._painting = True
             self._erase_mode = True
+            self._stroke_recorded = False
             self._last_stamp_rect = None
             self._apply_erase(col, row)
         elif event.button() == QtCore.Qt.MiddleButton:
@@ -266,6 +325,7 @@ class LevelCanvasWidget(QtWidgets.QWidget):
 
     def mouseReleaseEvent(self, event) -> None:
         self._painting = False
+        self._stroke_recorded = False
         self._last_stamp_rect = None
 
     def leaveEvent(self, event) -> None:
@@ -305,7 +365,6 @@ class LevelCanvasWidget(QtWidgets.QWidget):
             painter.drawText(rx + 1, ry, rw - 2, rh, QtCore.Qt.AlignCenter, str(tile_id))
 
     def _draw_event_guides(self, painter: QtGui.QPainter) -> None:
-        """Render visual overlays for waypoint_path, boss_spawn, minigame_config, and moving_group anchors."""
         sf = self.scale_factor
         r = max(3, 3 * sf)
 
@@ -360,7 +419,6 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         width = len(self.grid[0])
         cs = self.cell_size
 
-        # World background (/bg01..bg08)
         if self.show_background and not self.bg_pixmap.isNull():
             target_w = width * cs
             target_h = height * cs
@@ -369,7 +427,6 @@ class LevelCanvasWidget(QtWidgets.QWidget):
             if crop_w > 0 and crop_h > 0:
                 painter.drawPixmap(0, 0, target_w, target_h, self.bg_pixmap, 1, 1, crop_w, crop_h)
 
-        # Subtle grid lines
         painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 32), 1))
         for r in range(height + 1):
             painter.drawLine(0, r * cs, width * cs, r * cs)
@@ -380,7 +437,6 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         font.setBold(True)
         painter.setFont(font)
 
-        # Static layer bricks
         if self.tileset_resolver is not None:
             for col, row, tile_id, span_w, span_h in self.tileset_resolver.extract_bricks_from_grid(self.grid):
                 self._draw_brick_at(painter, col * cs, row * cs, tile_id, span_w, span_h)
@@ -391,7 +447,6 @@ class LevelCanvasWidget(QtWidgets.QWidget):
                     if tile_id > 0:
                         self._draw_brick_at(painter, col * cs, row * cs, tile_id, 1, 1)
 
-        # Moving group overlays
         if self.show_moving_groups and self.moving_overlays:
             for gx, gy, tile_id, span_w, span_h in self.moving_overlays:
                 rx = int(round(gx * cs))
@@ -400,7 +455,6 @@ class LevelCanvasWidget(QtWidgets.QWidget):
                 painter.setPen(QtGui.QPen(QtGui.QColor(255, 220, 120, 140), 1, QtCore.Qt.DashLine))
                 painter.drawRect(rx, ry, span_w * cs, span_h * cs)
 
-        # Power-up & Star event markers
         pen_w = 1 if self.scale_factor == 1 else 2
         for idx, ev in enumerate(self.events):
             if ev.get("type") not in ("powerup", "star"):
@@ -415,11 +469,9 @@ class LevelCanvasWidget(QtWidgets.QWidget):
                 painter.setPen(QtGui.QPen(badge_color, pen_w))
                 painter.drawRect(ec * cs + 1, er * cs + 1, cs - 2, cs - 2)
 
-        # Waypoint paths, boss spawns, and moving group anchors
         if self.show_event_guides:
             self._draw_event_guides(painter)
 
-        # Ghost stamp preview under cursor
         if self.hover_cell is not None and not self._painting:
             hc, hr = self.hover_cell
             if self.active_tile_id > 0:
@@ -435,7 +487,6 @@ class LevelCanvasWidget(QtWidgets.QWidget):
                 painter.setPen(QtGui.QPen(QtGui.QColor("#FF5252"), pen_w, QtCore.Qt.DashLine))
                 painter.drawRect(hc * cs, hr * cs, cs, cs)
 
-        # Selected cell cursor
         if self.selected_cell is not None:
             sc, sr = self.selected_cell
             painter.setPen(QtGui.QPen(QtGui.QColor("#FFFFFF"), pen_w))

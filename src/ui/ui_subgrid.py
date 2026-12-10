@@ -477,13 +477,14 @@ class MovingSubgridTab(QtWidgets.QWidget):
         ]
 
         if ev_type in ("powerup", "star"):
+            tp = self._level_model.tile_px if self._level_model is not None else 10
             new_ev = {
                 "type": ev_type,
                 "opcode": 21 if ev_type == "star" else 20,
                 "x": col,
                 "y": row,
-                "raw_x": col * 10,
-                "raw_y": row * 10,
+                "raw_x": col * tp,
+                "raw_y": row * tp,
                 "item_id": item_id,
                 "unk1": 7,
                 "unk2": 0,
@@ -502,7 +503,8 @@ class MovingSubgridTab(QtWidgets.QWidget):
             return
         _, _, data = cur
 
-        dlg = EventEditorDialog(is_new=True, parent=self)
+        tp = self._level_model.tile_px if self._level_model is not None else 10
+        dlg = EventEditorDialog(is_new=True, tile_px=tp, parent=self)
         res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
         if res != QtWidgets.QDialog.Accepted:
             return
@@ -530,7 +532,8 @@ class MovingSubgridTab(QtWidgets.QWidget):
         if not (0 <= row < len(events)):
             return
 
-        dlg = EventEditorDialog(event_data=events[row], is_new=False, parent=self)
+        tp = self._level_model.tile_px if self._level_model is not None else 10
+        dlg = EventEditorDialog(event_data=events[row], is_new=False, tile_px=tp, parent=self)
         res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
         if res != QtWidgets.QDialog.Accepted:
             return

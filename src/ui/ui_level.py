@@ -530,6 +530,7 @@ class LevelEditorTab(QtWidgets.QWidget):
         if self._level_model is None or self._resolver is None:
             return []
 
+        tp = float(self._level_model.tile_px)
         attrs_map = self._attrs_map()
         overlays: list[tuple[float, float, int, int, int]] = []
 
@@ -541,14 +542,14 @@ class LevelEditorTab(QtWidgets.QWidget):
                 continue
 
             layout_mode = int(params[0])
-            anchor_col = float(ev.get("x", 0)) / 10.0
-            anchor_row = float(ev.get("y", 0)) / 10.0
+            anchor_col = float(ev.get("x", 0)) / tp
+            anchor_row = float(ev.get("y", 0)) / tp
             sub_id = int(params[3])
             max_bricks = int(params[4])
             spacing_px = int(params[6])
             if spacing_px >= 256:
                 spacing_px -= 65536
-            spacing_cells = spacing_px / 10.0
+            spacing_cells = spacing_px / tp
 
             sub_data = self._level_model.moving_subgrids.get(sub_id)
             if sub_data is not None:
@@ -732,13 +733,14 @@ class LevelEditorTab(QtWidgets.QWidget):
         ]
 
         if ev_type in ("powerup", "star"):
+            tp = self._level_model.tile_px if self._level_model is not None else 10
             new_ev = {
                 "type": ev_type,
                 "opcode": 21 if ev_type == "star" else 20,
                 "x": col,
                 "y": row,
-                "raw_x": col * 10,
-                "raw_y": row * 10,
+                "raw_x": col * tp,
+                "raw_y": row * tp,
                 "item_id": item_id,
                 "unk1": 7,
                 "unk2": 0,
@@ -756,7 +758,13 @@ class LevelEditorTab(QtWidgets.QWidget):
             QtWidgets.QMessageBox.information(self, "No Level Loaded", "Open a JAR file first.")
             return
 
-        dlg = EventEditorDialog(is_new=True, max_subgrid_idx=self._max_subgrid_index(), parent=self)
+        tp = self._level_model.tile_px if self._level_model is not None else 10
+        dlg = EventEditorDialog(
+            is_new=True,
+            max_subgrid_idx=self._max_subgrid_index(),
+            tile_px=tp,
+            parent=self,
+        )
         res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
         if res != QtWidgets.QDialog.Accepted:
             return
@@ -784,10 +792,12 @@ class LevelEditorTab(QtWidgets.QWidget):
         if not (0 <= row < len(events)):
             return
 
+        tp = self._level_model.tile_px if self._level_model is not None else 10
         dlg = EventEditorDialog(
             event_data=events[row],
             is_new=False,
             max_subgrid_idx=self._max_subgrid_index(),
+            tile_px=tp,
             parent=self,
         )
         res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()

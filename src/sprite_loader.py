@@ -29,16 +29,19 @@ if ROOT_DIR not in sys.path:
 from parser import read_archive_entries
 
 
-SI_BUMPER_ENTRY = 6          # j.a[67] -> /si[6]  (t == 13 rolling bumper spheres)
-SI_BRICK_TILESET_ENTRY = 8   # j.a[69] -> /si[8]  (base brick tileset)
-SI_FALLING_BLOCK_ENTRY = 12  # j.a[73] -> /si[12] (t == 12 falling/crushing blocks)
-SI_SWITCH_ENTRY = 29         # j.a[90] -> /si[29] (b[0] == 19 switch bricks)
+SI_BUMPER_ENTRY = 6          # Rolling bumper spheres (t == 13)
+SI_BRICK_TILESET_ENTRY = 8   # Base brick tileset
+SI_FALLING_BLOCK_ENTRY = 12  # Falling / crushing blocks (t == 12)
+SI_SWITCH_ENTRY = 29         # Switch bricks (behavior == 19)
 
-# Known (sprite_entry -> alpha_entry) pairs from j.java j.b(...) calls
+VALID_PAL_FORMATS = (17476, 25861)
+VALID_DATA_FORMATS = (25840, 10225, 22258, 5632, 1024, 512, 22018)
+
+# Known (sprite_entry -> alpha_entry) pairs across s40v3a & s8000 builds
 KNOWN_ALPHA_PAIRS: dict[str, dict[int, int]] = {
     "d1": {9: 10, 11: 12},
-    "si": {4: 5, 18: 19, 30: 31, 37: 38, 43: 44, 45: 46, 50: 51},
-    "sm": {11: 12},
+    "si": {2: 3, 4: 5, 18: 19, 30: 31, 37: 38, 43: 44, 45: 46, 50: 51},
+    "sm": {11: 12, 12: 13},
     "sb": {2: 3},
 }
 
@@ -54,7 +57,7 @@ class BrickSpriteRender:
 
 
 def _qt_transform_for_flags(flags: int) -> QTransform:
-    """Replicate Gameloft transform table d.a = {0, 2, 1, 3, 5, 7, 4, 6}."""
+    """Replicate Gameloft transform table {0, 2, 1, 3, 5, 7, 4, 6}."""
     t_code = flags & 0x07
     tr = QTransform()
     if t_code == 1:
@@ -85,7 +88,7 @@ def _read_u32(buf: bytes, pos: int) -> tuple[int, int]:
 
 
 def is_valid_bsprite(raw: bytes) -> bool:
-    """Return True if a raw archive entry parses cleanly as a Gameloft BSprite."""
+    """Return True if a raw archive entry parses cleanly as a Gameloft BSprite (8-bit or 16-bit fmod offsets)."""
     if len(raw) < 16 or raw[0] not in (0, 1):
         return False
     try:
@@ -97,17 +100,45 @@ def is_valid_bsprite(raw: bytes) -> bool:
         return False
 
 
+def detect_tile_px_from_si(si_entries: list[bytes] | None) -> int:
+    """Auto-detect brick cell pixel size from /si[8] modules (10 for 240x320, 20 for 480x800)."""
+    if not si_entries or len(si_entries) <= SI_BRICK_TILESET_ENTRY or not si_entries[SI_BRICK_TILESET_ENTRY]:
+        return 10
+    try:
+        sp = BSprite(si_entries[SI_BRICK_TILESET_ENTRY])
+    except Exception:
+        return 10
+
+    counts: dict[int, int] = {}
+    for w, h in zip(sp.mod_w, sp.mod_h):
+        if w == h and 6 <= w <= 40:
+            counts[w] = counts.get(w, 0) + 1
+    if counts:
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+    return 10
+
+
 def detect_alpha_map_index(
     archive_name: str,
     entries: list[bytes],
     sprite_idx: int,
     sprite: BSprite,
 ) -> int | None:
-    """Detect whether a BSprite entry has a paired 4-bit alpha map in the same archive."""
+    """Detect whether a BSprite entry has a paired external alpha map in the same archive."""
     expected_len = sprite.expected_alpha_size()
     if expected_len <= 0:
         return None
 
+    # 1. Prefer exact byte-length match on the immediately following non-BSprite entry
+    next_idx = sprite_idx + 1
+    if (
+        0 <= next_idx < len(entries)
+        and len(entries[next_idx]) == expected_len
+        and not is_valid_bsprite(entries[next_idx])
+    ):
+        return next_idx
+
+    # 2. Fallback to known pairs (>= expected_len) for builds with padded alpha maps
     logical = archive_name.lstrip("/").lower()
     known_idx = KNOWN_ALPHA_PAIRS.get(logical, {}).get(sprite_idx)
     if (
@@ -118,23 +149,16 @@ def detect_alpha_map_index(
     ):
         return known_idx
 
-    # Dynamic fallback for other JAR builds: exact byte-length match on the immediately following entry
-    next_idx = sprite_idx + 1
-    if (
-        0 <= next_idx < len(entries)
-        and len(entries[next_idx]) == expected_len
-        and not is_valid_bsprite(entries[next_idx])
-    ):
-        return next_idx
-
     return None
 
 
 class BSprite:
-    """Decoder, renderer, editor, and re-encoder for Gameloft BSprite binary resources (d.java)."""
+    """Multi-version decoder, renderer, editor, and re-encoder for Gameloft BSprite resources."""
 
     def __init__(self, raw: bytes, strict: bool = False, alpha_map: bytes | None = None) -> None:
         self.version: int = 0
+        self.fmod_offset_bytes: int = 1  # 1 = int8 (s40v3a), 2 = int16 (s8000 / hi-res)
+        self.alpha_8bit: bool = False    # False = 4-bit nibble * 17, True = full 8-bit alpha
         self.num_modules: int = 0
         self.mod_x: list[int] = []
         self.mod_y: list[int] = []
@@ -176,60 +200,159 @@ class BSprite:
         self.png_atlases: list[QImage] = []
         self.trailing_bytes: bytes = b""
 
-        # Paired external 4-bit alpha map state (j.java: j.b() + j.a())
         self.alpha_map: bytearray | None = None
-        self.alpha_view_mode: str = "rgba"  # "rgba", "rgb_only", or "alpha_only"
+        self.alpha_view_mode: str = "rgba"
 
         self._module_cache: dict[tuple[int, int], QImage] = {}
         self._frame_cache: dict[tuple[int, int, int, bool], QImage] = {}
 
-        self._parse(raw, strict=strict)
+        self._parse_auto(raw, strict=strict)
         if alpha_map is not None:
             self.set_alpha_map(alpha_map)
 
-    def _parse(self, buf: bytes, strict: bool = False) -> None:
+    def _reset_parsed_fields(self) -> None:
+        self.version = 0
+        self.fmod_offset_bytes = 1
+        self.alpha_8bit = False
+        self.num_modules = 0
+        self.mod_x = []
+        self.mod_y = []
+        self.mod_w = []
+        self.mod_h = []
+        self.fmod_id = []
+        self.fmod_ox = []
+        self.fmod_oy = []
+        self.fmod_flags = []
+        self.frame_fmod_count = []
+        self.frame_fmod_start = []
+        self.aframe_id = []
+        self.aframe_dur = []
+        self.aframe_ox = []
+        self.aframe_oy = []
+        self.aframe_flags = []
+        self.anim_aframe_count = []
+        self.anim_aframe_start = []
+        self.pre_flags_bytes = b"\x00\x00"
+        self.flags = 0
+        self.pal_format = 0
+        self.num_palettes = 0
+        self.colors_per_palette = 0
+        self.palettes = []
+        self.data_format = 0
+        self.rle_mask = 0
+        self.rle_shift = 0
+        self.module_chunks = []
+        self.png_header_41 = b""
+        self.png_trns_8 = b""
+        self.png_idat_iend = b""
+        self.png_trns_lens = []
+        self.png_atlases = []
+        self.trailing_bytes = b""
+
+    def _parse_auto(self, buf: bytes, strict: bool = False) -> None:
+        """Try 8-bit and 16-bit fmod offsets and select the structurally valid layout."""
+        errors: list[str] = []
+        best_width: int | None = None
+        best_tail = 10**9
+
+        for width in (1, 2):
+            self._reset_parsed_fields()
+            try:
+                self._parse_attempt(buf, fmod_offset_bytes=width)
+                tail_len = len(self.trailing_bytes)
+                if tail_len < best_tail:
+                    best_tail = tail_len
+                    best_width = width
+                if tail_len == 0:
+                    break
+            except Exception as exc:
+                errors.append(f"{width}B-fmod: {exc}")
+
+        if best_width is not None:
+            if self.fmod_offset_bytes != best_width:
+                self._reset_parsed_fields()
+                self._parse_attempt(buf, fmod_offset_bytes=best_width)
+            return
+
+        if strict:
+            raise ValueError("; ".join(errors))
+
+        # Final best-effort fallback when strict=False
+        self._reset_parsed_fields()
+        self._parse_attempt(buf, fmod_offset_bytes=1)
+
+    def _parse_attempt(self, buf: bytes, fmod_offset_bytes: int) -> None:
+        n = len(buf)
+        if n < 12:
+            raise ValueError(f"Buffer too small ({n} bytes).")
+
         pos = 0
+        self.fmod_offset_bytes = fmod_offset_bytes
+        self.alpha_8bit = fmod_offset_bytes == 2
         self.version = buf[pos]
         pos += 1
-        self.num_modules, pos = _read_u16(buf, pos)
+        if self.version not in (0, 1):
+            raise ValueError(f"Unsupported BSprite version: {self.version}")
 
-        if strict and (self.version not in (0, 1) or self.num_modules > 4096):
-            raise ValueError("Invalid BSprite header.")
+        self.num_modules, pos = _read_u16(buf, pos)
+        if self.num_modules > 4096:
+            raise ValueError(f"Unreasonable module count: {self.num_modules}")
 
         if self.num_modules > 0:
             if self.version == 1:
+                if pos + self.num_modules * 2 > n:
+                    raise ValueError("Truncated module positions.")
                 self.mod_x = list(buf[pos : pos + self.num_modules])
                 pos += self.num_modules
                 self.mod_y = list(buf[pos : pos + self.num_modules])
                 pos += self.num_modules
 
+            if pos + self.num_modules * 4 > n:
+                raise ValueError("Truncated module dimensions.")
             self.mod_w = list(struct.unpack_from(f"<{self.num_modules}H", buf, pos))
             pos += self.num_modules * 2
             self.mod_h = list(struct.unpack_from(f"<{self.num_modules}H", buf, pos))
             pos += self.num_modules * 2
 
+        if pos + 2 > n:
+            raise ValueError("Truncated fmodule count.")
         num_fmodules, pos = _read_u16(buf, pos)
         if num_fmodules > 0:
+            need = num_fmodules * (2 + 2 * fmod_offset_bytes)
+            if pos + need > n:
+                raise ValueError("Truncated fmodule table.")
             self.fmod_id = list(buf[pos : pos + num_fmodules])
             pos += num_fmodules
-            self.fmod_ox = list(struct.unpack_from(f"<{num_fmodules}b", buf, pos))
-            pos += num_fmodules
-            self.fmod_oy = list(struct.unpack_from(f"<{num_fmodules}b", buf, pos))
-            pos += num_fmodules
+            off_fmt = f"<{num_fmodules}{'h' if fmod_offset_bytes == 2 else 'b'}"
+            off_bytes = num_fmodules * fmod_offset_bytes
+            self.fmod_ox = list(struct.unpack_from(off_fmt, buf, pos))
+            pos += off_bytes
+            self.fmod_oy = list(struct.unpack_from(off_fmt, buf, pos))
+            pos += off_bytes
             self.fmod_flags = list(buf[pos : pos + num_fmodules])
             pos += num_fmodules
 
+        if pos + 2 > n:
+            raise ValueError("Truncated frame count.")
         num_frames, pos = _read_u16(buf, pos)
         if num_frames > 0:
+            if pos + num_frames > n:
+                raise ValueError("Truncated frame table.")
             self.frame_fmod_count = list(buf[pos : pos + num_frames])
             pos += num_frames
             acc = 0
             for cnt in self.frame_fmod_count:
                 self.frame_fmod_start.append(acc)
                 acc += cnt
+            if acc > num_fmodules:
+                raise ValueError(f"Frame fmod sum ({acc}) exceeds num_fmodules ({num_fmodules}).")
 
+        if pos + 2 > n:
+            raise ValueError("Truncated aframe count.")
         num_aframes, pos = _read_u16(buf, pos)
         if num_aframes > 0:
+            if pos + num_aframes * 5 > n:
+                raise ValueError("Truncated aframe table.")
             self.aframe_id = list(buf[pos : pos + num_aframes])
             pos += num_aframes
             self.aframe_dur = list(buf[pos : pos + num_aframes])
@@ -241,27 +364,37 @@ class BSprite:
             self.aframe_flags = list(buf[pos : pos + num_aframes])
             pos += num_aframes
 
+        if pos + 2 > n:
+            raise ValueError("Truncated animation count.")
         num_anims, pos = _read_u16(buf, pos)
         if num_anims > 0:
+            if pos + num_anims > n:
+                raise ValueError("Truncated animation table.")
             self.anim_aframe_count = list(buf[pos : pos + num_anims])
             pos += num_anims
             acc = 0
             for cnt in self.anim_aframe_count:
                 self.anim_aframe_start.append(acc)
                 acc += cnt
+            if acc > num_aframes:
+                raise ValueError(f"Anim aframe sum ({acc}) exceeds num_aframes ({num_aframes}).")
 
-        if self.num_modules <= 0 or pos + 6 > len(buf):
-            if strict:
-                raise ValueError("Truncated BSprite flags section.")
+        if self.num_modules <= 0:
+            self.trailing_bytes = buf[pos:]
             return
+
+        if pos + 6 > n:
+            raise ValueError("Truncated BSprite flags section.")
 
         self.pre_flags_bytes = buf[pos : pos + 2]
         pos += 2
         self.flags, pos = _read_u32(buf, pos)
 
         if (self.flags & 0x1000000) != 0:
+            if pos + 4 > n:
+                raise ValueError("Truncated indexed palette header.")
             self.pal_format, pos = _read_u16(buf, pos)
-            if strict and self.pal_format not in (17476, 25861):
+            if self.pal_format not in VALID_PAL_FORMATS:
                 raise ValueError(f"Unsupported palette format: {self.pal_format}")
             self.num_palettes = buf[pos]
             pos += 1
@@ -269,6 +402,12 @@ class BSprite:
             pos += 1
             if self.colors_per_palette == 0:
                 self.colors_per_palette = 256
+            if self.num_palettes <= 0:
+                raise ValueError("Palette count is 0.")
+
+            pal_bytes = self.num_palettes * self.colors_per_palette * 2
+            if pos + pal_bytes + 2 > n:
+                raise ValueError("Truncated palette data.")
 
             for _ in range(self.num_palettes):
                 pal: list[int] = []
@@ -280,7 +419,7 @@ class BSprite:
                         g = ((c16 >> 4) & 0xF) * 17
                         b = (c16 & 0xF) * 17
                         pal.append((a << 24) | (r << 16) | (g << 8) | b)
-                    elif self.pal_format == 25861:  # RGB565 with 0xF81F transparent key
+                    else:  # 25861: RGB565 with 0xF81F transparent key
                         if c16 == 63519:
                             pal.append(0x00000000)
                         else:
@@ -288,11 +427,12 @@ class BSprite:
                             g = ((c16 >> 5) & 0x3F) << 2
                             b = (c16 & 0x1F) << 3
                             pal.append(0xFF000000 | (r << 16) | (g << 8) | b)
-                    else:
-                        pal.append(0xFF000000)
                 self.palettes.append(pal)
 
             self.data_format, pos = _read_u16(buf, pos)
+            if self.data_format not in VALID_DATA_FORMATS:
+                raise ValueError(f"Unsupported module data format: {self.data_format}")
+
             if self.data_format == 25840:
                 tmp = self.colors_per_palette - 1
                 self.rle_mask = 1
@@ -304,20 +444,28 @@ class BSprite:
                 self.rle_mask -= 1
 
             for _ in range(self.num_modules):
+                if pos + 2 > n:
+                    raise ValueError("Truncated module chunk length.")
                 chunk_len, pos = _read_u16(buf, pos)
-                if pos + chunk_len > len(buf):
-                    raise ValueError("Truncated BSprite module data.")
+                if pos + chunk_len > n:
+                    raise ValueError(f"Truncated module chunk ({chunk_len} bytes at offset {pos}/{n}).")
                 self.module_chunks.append(buf[pos : pos + chunk_len])
                 pos += chunk_len
 
         elif (self.flags & 0x20000000) != 0:
+            if pos + 53 > n:
+                raise ValueError("Truncated PNG atlas header.")
             self.num_palettes = buf[pos]
             pos += 1
             self.colors_per_palette = buf[pos]
             pos += 1
             if self.colors_per_palette == 0:
                 self.colors_per_palette = 256
+            if self.num_palettes <= 0:
+                raise ValueError("PNG atlas palette count is 0.")
             idat_iend_len, pos = _read_u16(buf, pos)
+            if pos + 49 + idat_iend_len > n:
+                raise ValueError("Truncated PNG atlas IDAT/IEND block.")
 
             self.png_header_41 = buf[pos : pos + 41]
             pos += 41
@@ -326,16 +474,18 @@ class BSprite:
             self.png_idat_iend = buf[pos : pos + idat_iend_len]
             pos += idat_iend_len
 
-            if strict and not self.png_header_41.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise ValueError("Invalid PNG atlas header.")
+            if not self.png_header_41.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("Invalid PNG atlas signature.")
 
             plte_data_len = self.colors_per_palette * 3 + 4
             for _ in range(self.num_palettes):
+                if pos + 1 > n:
+                    raise ValueError("Truncated PNG atlas tRNS length.")
                 trns_len = buf[pos]
                 pos += 1
                 self.png_trns_lens.append(trns_len)
                 pal_block_len = plte_data_len + trns_len + 4
-                if pos + pal_block_len > len(buf):
+                if pos + pal_block_len > n:
                     raise ValueError("Truncated PNG atlas palette block.")
                 pal_block = buf[pos : pos + pal_block_len]
                 pos += pal_block_len
@@ -358,11 +508,12 @@ class BSprite:
                 png_bytes = self.png_header_41 + plte_part + self.png_trns_8 + padded_trns + trns_crc + self.png_idat_iend
                 atlas = QImage.fromData(png_bytes, "PNG")
                 self.png_atlases.append(atlas.convertToFormat(QImage.Format_ARGB32))
+        else:
+            raise ValueError(f"Unsupported BSprite flags: 0x{self.flags:08X}")
 
         self.trailing_bytes = buf[pos:]
 
     def expected_alpha_size(self) -> int:
-        """Total bytes required for a paired alpha map across all non-empty modules."""
         return sum(w * h for w, h in zip(self.mod_w, self.mod_h) if w > 0 and h > 0)
 
     def set_alpha_map(self, raw: bytes | None) -> None:
@@ -380,7 +531,6 @@ class BSprite:
             self.clear_caches()
 
     def get_module_alpha_slice(self, mod_idx: int) -> tuple[int, int]:
-        """Return (start, end) byte indices inside alpha_map for module mod_idx."""
         offset = 0
         for i in range(mod_idx):
             w, h = self.mod_w[i], self.mod_h[i]
@@ -390,8 +540,18 @@ class BSprite:
         size = (w * h) if (w > 0 and h > 0) else 0
         return offset, offset + size
 
+    def _decode_alpha_byte(self, raw_b: int) -> int:
+        if self.alpha_8bit:
+            return raw_b & 0xFF
+        return ((raw_b >> 4) & 0x0F) * 17
+
+    def _encode_alpha_byte(self, alpha_val: int) -> int:
+        alpha_val &= 0xFF
+        if self.alpha_8bit:
+            return alpha_val
+        return ((alpha_val >> 4) & 0x0F) * 17
+
     def get_module_alpha_image(self, mod_idx: int) -> QImage:
-        """Render the 4-bit paired alpha mask of a module as an opaque grayscale QImage."""
         if self.alpha_map is None or not (0 <= mod_idx < self.num_modules):
             return QImage()
         w, h = self.mod_w[mod_idx], self.mod_h[mod_idx]
@@ -403,13 +563,12 @@ class BSprite:
 
         buf = bytearray(w * h * 4)
         for p_i in range(w * h):
-            a8 = ((self.alpha_map[start + p_i] >> 4) & 0x0F) * 17
+            a8 = self._decode_alpha_byte(self.alpha_map[start + p_i])
             argb = 0xFF000000 | (a8 << 16) | (a8 << 8) | a8
             struct.pack_into("<I", buf, p_i * 4, argb)
         return QImage(bytes(buf), w, h, w * 4, QImage.Format_ARGB32).copy()
 
     def replace_module_alpha(self, mod_idx: int, image: QImage) -> None:
-        """Overwrite a module's paired alpha map slice from a grayscale or transparent PNG."""
         if self.alpha_map is None:
             raise ValueError("This sprite does not have a paired alpha map.")
         if not (0 <= mod_idx < self.num_modules):
@@ -425,14 +584,9 @@ class BSprite:
             )
 
         img = image.convertToFormat(QImage.Format_ARGB32)
-        has_transparency = False
-        for y in range(h):
-            for x in range(w):
-                if img.pixelColor(x, y).alpha() < 255:
-                    has_transparency = True
-                    break
-            if has_transparency:
-                break
+        has_transparency = any(
+            img.pixelColor(x, y).alpha() < 255 for y in range(h) for x in range(w)
+        )
 
         new_alpha = bytearray(w * h)
         for y in range(h):
@@ -440,8 +594,7 @@ class BSprite:
             for x in range(w):
                 qc = img.pixelColor(x, y)
                 val = qc.alpha() if has_transparency else ((qc.red() * 299 + qc.green() * 587 + qc.blue() * 114) // 1000)
-                a4 = (val >> 4) & 0x0F
-                new_alpha[row_off + x] = a4 * 17
+                new_alpha[row_off + x] = self._encode_alpha_byte(val)
 
         start, end = self.get_module_alpha_slice(mod_idx)
         if end > len(self.alpha_map):
@@ -450,10 +603,11 @@ class BSprite:
         self.clear_caches()
 
     def format_summary(self) -> str:
-        """Human-readable format string for the Sprite Editor UI."""
-        alpha_tag = " + 4-bit AlphaMap" if self.alpha_map is not None else ""
+        off_tag = " [16b-off]" if self.fmod_offset_bytes == 2 else ""
+        alpha_bits = "8-bit" if self.alpha_8bit else "4-bit"
+        alpha_tag = f" + {alpha_bits} AlphaMap" if self.alpha_map is not None else ""
         if (self.flags & 0x20000000) != 0:
-            return f"PNG Atlas ({self.num_palettes} pal x {self.colors_per_palette} col){alpha_tag}"
+            return f"PNG Atlas ({self.num_palettes} pal x {self.colors_per_palette} col){off_tag}{alpha_tag}"
         pal_name = {17476: "ARGB4444", 25861: "RGB565"}.get(self.pal_format, f"Pal:{self.pal_format}")
         fmt_name = {
             25840: "BitRLE",
@@ -464,7 +618,7 @@ class BSprite:
             512: "1-bit",
             22018: "Raw8",
         }.get(self.data_format, str(self.data_format))
-        return f"{pal_name} / {fmt_name} ({self.num_palettes} pal x {self.colors_per_palette} col){alpha_tag}"
+        return f"{pal_name} / {fmt_name} ({self.num_palettes} pal x {self.colors_per_palette} col){off_tag}{alpha_tag}"
 
     def clear_caches(self) -> None:
         self._module_cache.clear()
@@ -525,7 +679,6 @@ class BSprite:
             self.png_atlases[palette_idx] = QImage.fromData(png_bytes, "PNG").convertToFormat(QImage.Format_ARGB32)
 
     def replace_module_image(self, mod_idx: int, image: QImage, palette_idx: int = 0) -> None:
-        """Replace a module's pixels (and paired alpha map slice if present) from an RGBA PNG."""
         if (self.flags & 0x1000000) == 0:
             raise ValueError("Direct module replacement is only supported for indexed (0x1000000) BSprite files.")
         if not (0 <= mod_idx < self.num_modules):
@@ -535,23 +688,14 @@ class BSprite:
 
         img = image.convertToFormat(QImage.Format_ARGB32)
         new_w, new_h = img.width(), img.height()
-        if new_w <= 0 or new_h <= 0 or new_w > 255 or new_h > 255:
-            raise ValueError(f"Module dimensions must be between 1x1 and 255x255, got {new_w}x{new_h}.")
+        if new_w <= 0 or new_h <= 0 or new_w > 65535 or new_h > 65535:
+            raise ValueError(f"Invalid module dimensions: {new_w}x{new_h}.")
 
         pal_idx = max(0, min(palette_idx, max(0, self.num_palettes - 1)))
         pal = self.palettes[pal_idx]
         use_external_alpha = self.alpha_map is not None
 
-        if self.data_format != 22018:
-            raw_chunks: list[bytes] = []
-            for idx in range(self.num_modules):
-                if idx == mod_idx:
-                    raw_chunks.append(b"")
-                else:
-                    w_i, h_i = self.mod_w[idx], self.mod_h[idx]
-                    raw_chunks.append(bytes(self._decode_indices(self.module_chunks[idx], w_i * h_i)))
-            self.module_chunks = raw_chunks
-            self.data_format = 22018
+        self.ensure_raw8_modules()
 
         transparent_idx: int | None = None
         pal_rgba: list[tuple[int, int, int, int]] = []
@@ -575,8 +719,7 @@ class BSprite:
                 a, r, g, b = qc.alpha(), qc.red(), qc.green(), qc.blue()
 
                 if new_alpha is not None:
-                    new_alpha[row_off + x] = ((a >> 4) & 0x0F) * 17
-                    # With an external alpha map, match RGB directly so semi-transparent pixels keep their tint
+                    new_alpha[row_off + x] = self._encode_alpha_byte(a)
                     key = (255, r, g, b)
                 else:
                     key = (a, r, g, b)
@@ -616,7 +759,6 @@ class BSprite:
         self.clear_caches()
 
     def find_transparent_index(self, palette_idx: int = 0) -> int:
-        """Return the first transparent palette index (alpha < 16), or 0 if none exists."""
         if not self.palettes:
             return 0
         pal = self.palettes[max(0, min(palette_idx, len(self.palettes) - 1))]
@@ -626,7 +768,6 @@ class BSprite:
         return 0
 
     def ensure_raw8_modules(self) -> None:
-        """Convert all indexed module chunks to Raw8 (22018) so pixels can be edited directly."""
         if (self.flags & 0x1000000) == 0:
             raise ValueError("Direct pixel editing is only supported for indexed (0x1000000) BSprite files.")
         if self.data_format == 22018:
@@ -642,10 +783,9 @@ class BSprite:
         self.data_format = 22018
 
     def add_blank_module(self, width: int, height: int, fill_index: int = 0) -> int:
-        """Append a new Raw8 module to an indexed BSprite and return its module index."""
         self.ensure_raw8_modules()
-        width = max(1, min(255, int(width)))
-        height = max(1, min(255, int(height)))
+        width = max(1, min(65535, int(width)))
+        height = max(1, min(65535, int(height)))
         fill_byte = int(fill_index) & 0xFF
 
         if self.version == 1:
@@ -659,7 +799,6 @@ class BSprite:
         return self.num_modules - 1
 
     def ensure_frame_count(self, min_frames: int) -> None:
-        """Pad frame_fmod_count with empty frames up to min_frames."""
         if min_frames <= len(self.frame_fmod_count):
             return
         while len(self.frame_fmod_count) < min_frames:
@@ -685,7 +824,6 @@ class BSprite:
         tile_w: int = 10,
         tile_h: int = 10,
     ) -> int:
-        """Ensure frame_idx owns a dedicated untransformed tile_w x tile_h Raw8 module."""
         self.ensure_raw8_modules()
         self.ensure_frame_count(frame_idx + 1)
 
@@ -705,7 +843,6 @@ class BSprite:
             ):
                 return mod_id
 
-        # Snapshot existing visual into a fresh dedicated module so shared/flipped tiles stay intact
         prev_img = self.render_frame(frame_idx, palette_idx, preserve_origin=True)
         canvas = QImage(tile_w, tile_h, QImage.Format_ARGB32)
         canvas.fill(0x00000000)
@@ -763,9 +900,10 @@ class BSprite:
         num_fmod = len(self.fmod_id)
         out.extend(struct.pack("<H", num_fmod))
         if num_fmod > 0:
+            off_fmt = f"<{num_fmod}{'h' if self.fmod_offset_bytes == 2 else 'b'}"
             out.extend(bytes(v & 0xFF for v in self.fmod_id))
-            out.extend(struct.pack(f"<{num_fmod}b", *self.fmod_ox))
-            out.extend(struct.pack(f"<{num_fmod}b", *self.fmod_oy))
+            out.extend(struct.pack(off_fmt, *self.fmod_ox))
+            out.extend(struct.pack(off_fmt, *self.fmod_oy))
             out.extend(bytes(v & 0xFF for v in self.fmod_flags))
 
         num_frames = len(self.frame_fmod_count)
@@ -862,7 +1000,6 @@ class BSprite:
                 color_idx = b & mask
                 run = (b >> shift) + 1
                 out.extend([color_idx] * run)
-
         elif fmt == 10225:
             while len(out) < pixel_count and i < n:
                 b = chunk[i]
@@ -873,7 +1010,6 @@ class BSprite:
                     out.extend([color_idx] * (b - 128))
                 else:
                     out.append(b)
-
         elif fmt == 22258:
             while len(out) < pixel_count and i < n:
                 b = chunk[i]
@@ -886,14 +1022,12 @@ class BSprite:
                     val = chunk[i]
                     i += 1
                     out.extend([val] * b)
-
         elif fmt == 5632:
             while len(out) < pixel_count and i < n:
                 b = chunk[i]
                 i += 1
                 out.append((b >> 4) & 0x0F)
                 out.append(b & 0x0F)
-
         elif fmt == 1024:
             while len(out) < pixel_count and i < n:
                 b = chunk[i]
@@ -902,14 +1036,12 @@ class BSprite:
                 out.append((b >> 4) & 0x03)
                 out.append((b >> 2) & 0x03)
                 out.append(b & 0x03)
-
         elif fmt == 512:
             while len(out) < pixel_count and i < n:
                 b = chunk[i]
                 i += 1
                 for bit in range(7, -1, -1):
                     out.append((b >> bit) & 0x01)
-
         elif fmt == 22018:
             out.extend(chunk[:pixel_count])
 
@@ -964,7 +1096,7 @@ class BSprite:
         if alpha_start >= 0:
             for p_i, c_idx in enumerate(indices):
                 rgb = (pal[c_idx] if c_idx < len(pal) else 0) & 0x00FFFFFF
-                a8 = ((self.alpha_map[alpha_start + p_i] >> 4) & 0x0F) * 17
+                a8 = self._decode_alpha_byte(self.alpha_map[alpha_start + p_i])
                 struct.pack_into("<I", argb_buf, p_i * 4, (a8 << 24) | rgb)
         else:
             for p_i, c_idx in enumerate(indices):
@@ -976,7 +1108,6 @@ class BSprite:
         return img
 
     def render_fmod_by_index(self, fmod_idx: int, palette_idx: int = 0) -> QImage:
-        """Render a single frame-module entry by index (used by BSprite fonts whose glyphs live in Frame 0)."""
         if fmod_idx < 0 or fmod_idx >= len(self.fmod_id):
             return QImage()
 
@@ -1109,6 +1240,9 @@ class BSprite:
         p.end()
         return canvas
 
+    def _fmod_offset_limits(self) -> tuple[int, int]:
+        return (-32768, 32767) if self.fmod_offset_bytes == 2 else (-128, 127)
+
     def _rebuild_frame_starts(self) -> None:
         self.frame_fmod_start = []
         acc = 0
@@ -1124,7 +1258,6 @@ class BSprite:
             acc += cnt
 
     def get_frame_entries(self, frame_idx: int) -> list[dict[str, int | bool]]:
-        """Return decoded frame-module entries belonging to frame_idx."""
         if not (0 <= frame_idx < len(self.frame_fmod_count)):
             return []
         start = self.frame_fmod_start[frame_idx]
@@ -1160,10 +1293,11 @@ class BSprite:
         if not (0 <= local_idx < count):
             raise IndexError(f"Frame-module index out of range: {local_idx}")
 
+        lo, hi = self._fmod_offset_limits()
         idx = self.frame_fmod_start[frame_idx] + local_idx
         target = max(0, min(1023, int(target)))
-        ox = max(-128, min(127, int(ox)))
-        oy = max(-128, min(127, int(oy)))
+        ox = max(lo, min(hi, int(ox)))
+        oy = max(lo, min(hi, int(oy)))
         transform = int(transform) & 0x07
 
         preserved = self.fmod_flags[idx] & 0x28
@@ -1191,13 +1325,14 @@ class BSprite:
         if count >= 255:
             raise ValueError("A single frame cannot exceed 255 frame-modules.")
 
+        lo, hi = self._fmod_offset_limits()
         insert_pos = self.frame_fmod_start[frame_idx] + count
         target = max(0, min(1023, int(target)))
         flags = ((target >> 2) & 0xC0) | (0x10 if is_subframe else 0x00) | (int(transform) & 0x07)
 
         self.fmod_id.insert(insert_pos, target & 0xFF)
-        self.fmod_ox.insert(insert_pos, max(-128, min(127, int(ox))))
-        self.fmod_oy.insert(insert_pos, max(-128, min(127, int(oy))))
+        self.fmod_ox.insert(insert_pos, max(lo, min(hi, int(ox))))
+        self.fmod_oy.insert(insert_pos, max(lo, min(hi, int(oy))))
         self.fmod_flags.insert(insert_pos, flags)
         self.frame_fmod_count[frame_idx] = count + 1
         self._rebuild_frame_starts()
@@ -1236,7 +1371,6 @@ class BSprite:
         return new_local
 
     def get_anim_entries(self, anim_idx: int) -> list[dict[str, int]]:
-        """Return decoded anim-frame entries belonging to anim_idx."""
         if not (0 <= anim_idx < len(self.anim_aframe_count)):
             return []
         start = self.anim_aframe_start[anim_idx]
@@ -1374,7 +1508,6 @@ class BSprite:
         palette_idx: int = 0,
         flags: int = 0,
     ) -> tuple[QImage, int, int]:
-        """Render frame including its (0, 0) anchor and return (image, origin_x, origin_y)."""
         parts = self.collect_frame_render_parts(frame_idx, 0, 0, palette_idx, flags)
         return self._compose_parts_with_origin(parts)
 
@@ -1384,7 +1517,6 @@ class BSprite:
         aframe_idx: int = 0,
         palette_idx: int = 0,
     ) -> tuple[QImage, int, int]:
-        """Render animation step including its (0, 0) anchor and return (image, origin_x, origin_y)."""
         parts = self.collect_anim_render_parts(anim_idx, aframe_idx, 0, 0, palette_idx)
         return self._compose_parts_with_origin(parts)
 
@@ -1434,7 +1566,7 @@ class BSprite:
 
 
 class BrickTilesetResolver:
-    """Resolves all brick visuals from /l against /si entries (a[67], a[69], a[73], a[81..90])."""
+    """Resolves all brick visuals from /l against /si entries across 10px and 20px builds."""
 
     def __init__(
         self,
@@ -1442,6 +1574,7 @@ class BrickTilesetResolver:
         brick_attributes: list[dict[str, int]],
         brick_properties: list[dict[str, Any]],
         tileset_map: dict[str, Any] | None,
+        tile_px: int | None = None,
     ) -> None:
         self._si_entries = si_entries
         self._si_sprites: dict[int, BSprite] = {}
@@ -1450,6 +1583,7 @@ class BrickTilesetResolver:
         if base_sprite is None:
             raise ValueError(f"Missing brick tileset sprite at /si[{SI_BRICK_TILESET_ENTRY}].")
         self.sprite: BSprite = base_sprite
+        self.tile_px: int = tile_px if tile_px is not None else detect_tile_px_from_si(si_entries)
 
         self.attrs_by_id: dict[int, dict[str, int]] = {
             int(item["tile_id"]): item for item in brick_attributes
@@ -1477,7 +1611,14 @@ class BrickTilesetResolver:
         if entry_idx in self._si_sprites:
             return self._si_sprites[entry_idx]
         if 0 <= entry_idx < len(self._si_entries) and self._si_entries[entry_idx]:
-            sp = BSprite(self._si_entries[entry_idx])
+            raw = self._si_entries[entry_idx]
+            try:
+                sp = BSprite(raw)
+            except Exception as exc:
+                raise ValueError(
+                    f"Failed to parse /si[{entry_idx}] as BSprite "
+                    f"(size={len(raw)} bytes, head={raw[:16].hex(' ')}): {exc}"
+                ) from exc
             alpha_idx = detect_alpha_map_index("si", self._si_entries, entry_idx, sp)
             if alpha_idx is not None:
                 sp.set_alpha_map(self._si_entries[alpha_idx])
@@ -1742,7 +1883,9 @@ class BrickTilesetResolver:
         if key in self._render_cache:
             return self._render_cache[key]
 
-        empty_res = BrickSpriteRender(QPixmap(), 0, 0, span_w * 10, span_h * 10)
+        tp = self.tile_px
+        half = tp // 2
+        empty_res = BrickSpriteRender(QPixmap(), 0, 0, span_w * tp, span_h * tp)
         attr = self.attrs_by_id.get(tile_id)
         if not attr:
             self._render_cache[key] = empty_res
@@ -1759,7 +1902,7 @@ class BrickTilesetResolver:
         if brick_t == 13:
             bumper_sp = self.get_si_sprite(SI_BUMPER_ENTRY)
             if bumper_sp is not None:
-                parts.extend(bumper_sp.collect_frame_render_parts(0, (span_w * 5) - 10, (span_h * 5) - 10, 0))
+                parts.extend(bumper_sp.collect_frame_render_parts(0, (span_w * half) - tp, (span_h * half) - tp, 0))
 
         elif brick_t == 12:
             fall_sp = self.get_si_sprite(SI_FALLING_BLOCK_ENTRY)
@@ -1787,28 +1930,28 @@ class BrickTilesetResolver:
 
                 if 7 <= var <= 10 and mat < 5:
                     add_base_tile(n7, n8, 0, 0)
-                    add_base_tile(n7 + 1, n8, 10, 0)
+                    add_base_tile(n7 + 1, n8, tp, 0)
                 else:
                     for cx in range(span_w):
                         dx = 0 if cx == 0 else (2 if cx == span_w - 1 else 1)
                         for cy in range(span_h):
                             dy = 0 if cy == 0 else (2 if cy == span_h - 1 else 1)
-                            add_base_tile(n7 + dx, n8 + dy, cx * 10, cy * 10)
+                            add_base_tile(n7 + dx, n8 + dy, cx * tp, cy * tp)
 
             if behavior == 19:
                 sw_sp = self.get_si_sprite(SI_SWITCH_ENTRY)
                 if sw_sp is not None:
                     for k in range(span_w):
                         f_id = 0 if k == 0 else (2 if k == span_w - 1 else 1)
-                        parts.extend(sw_sp.collect_frame_render_parts(f_id, k * 10, 0, 0))
+                        parts.extend(sw_sp.collect_frame_render_parts(f_id, k * tp, 0, 0))
 
             if overlay_offset >= 0:
                 ov_sp = self.get_si_sprite(20 + overlay_offset)
                 if ov_sp is not None:
                     is_centered = behavior in (12, 13, 14, 20)
                     anim_id = 0 if is_centered else overlay_anim
-                    ox = (span_w * 5) if is_centered else 0
-                    oy = (span_h * 5) if is_centered else 0
+                    ox = (span_w * half) if is_centered else 0
+                    oy = (span_h * half) if is_centered else 0
                     parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, 0))
 
         if not parts:
@@ -1817,8 +1960,8 @@ class BrickTilesetResolver:
 
         min_x = min(0, *(x for _, x, _ in parts))
         min_y = min(0, *(y for _, _, y in parts))
-        max_x = max(span_w * 10, *(x + img.width() for img, x, _ in parts))
-        max_y = max(span_h * 10, *(y + img.height() for img, _, y in parts))
+        max_x = max(span_w * tp, *(x + img.width() for img, x, _ in parts))
+        max_y = max(span_h * tp, *(y + img.height() for img, _, y in parts))
 
         native_w = max(1, max_x - min_x)
         native_h = max(1, max_y - min_y)

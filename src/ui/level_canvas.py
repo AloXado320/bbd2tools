@@ -114,6 +114,9 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         self.active_tile_id: int = 0
         self.stamp_w: int = 1
         self.stamp_h: int = 1
+        self.tile_px: int = 10
+        self.scale_factor: int = 1
+        self.cell_size: int = self.tile_px * self.scale_factor
         self.selected_cell: tuple[int, int] | None = None
         self.hover_cell: tuple[int, int] | None = None
         self._painting: bool = False
@@ -124,7 +127,7 @@ class LevelCanvasWidget(QtWidgets.QWidget):
 
     def set_scale(self, factor: int) -> None:
         self.scale_factor = max(1, min(8, factor))
-        self.cell_size = 10 * self.scale_factor
+        self.cell_size = self.tile_px * self.scale_factor
         self._update_canvas_size()
         self.update()
 
@@ -158,6 +161,8 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         self.events = events
         self.attrs_map = attrs_map
         self.tileset_resolver = resolver
+        self.tile_px = resolver.tile_px if resolver is not None else 10
+        self.cell_size = self.tile_px * self.scale_factor
         self.bg_pixmap = bg_pixmap if bg_pixmap is not None else QtGui.QPixmap()
         self.active_palette = palette_idx
         self.moving_overlays = moving_overlays if moving_overlays is not None else []
@@ -422,10 +427,14 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         if self.show_background and not self.bg_pixmap.isNull():
             target_w = width * cs
             target_h = height * cs
-            crop_w = min(self.bg_pixmap.width() - 1, width * 10)
-            crop_h = min(self.bg_pixmap.height() - 1, height * 10)
+            bg_w = self.bg_pixmap.width()
+            bg_h = self.bg_pixmap.height()
+            crop_w = min(bg_w, width * self.tile_px)
+            crop_h = min(bg_h, height * self.tile_px)
+            crop_x = max(0, (bg_w - crop_w) // 2)
+            crop_y = 1 if bg_h > crop_h else 0
             if crop_w > 0 and crop_h > 0:
-                painter.drawPixmap(0, 0, target_w, target_h, self.bg_pixmap, 1, 1, crop_w, crop_h)
+                painter.drawPixmap(0, 0, target_w, target_h, self.bg_pixmap, crop_x, crop_y, crop_w, crop_h)
 
         painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 32), 1))
         for r in range(height + 1):

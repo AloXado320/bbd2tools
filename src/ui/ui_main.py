@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import os
+import traceback
 
 from Qt import QtGui, QtWidgets
 
 from parser import read_archive_bytes, write_archive_bytes
 from src.jar_io import JarSession
 from src.level_codec import LevelArchiveModel, decode_levels_bytes, encode_levels_bytes
-from src.sprite_loader import BrickTilesetResolver
+from src.sprite_loader import BrickTilesetResolver, detect_tile_px_from_si
 from src.string_codec import decode_string_archive_bytes, encode_string_archive_bytes
 from src.ui.ui_archive import ArchiveManagerTab
 from src.ui.ui_font import FontGlyphMapDialog
@@ -224,6 +225,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 brick_attributes=self.level_model.brick_attributes,
                 brick_properties=self.level_model.brick_properties,
                 tileset_map=self.level_model.tileset_map,
+                tile_px=self.level_model.tile_px,
             )
 
     def _si_entries_ref(self) -> list[bytes] | None:
@@ -276,7 +278,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         if logical == "l":
-            self.level_model = decode_levels_bytes(write_archive_bytes(payloads))
+            si_tile_px = detect_tile_px_from_si(self._si_entries_ref())
+            self.level_model = decode_levels_bytes(write_archive_bytes(payloads), tile_px=si_tile_px)
             self._rebuild_tileset_resolver()
             self._reload_level_tabs()
             self.rules_tab.load_model(self.level_model)
@@ -298,6 +301,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not path:
             return
 
+        stage = "Opening JAR container"
         try:
             session = JarSession(path)
             self.jar_session = session
@@ -306,7 +310,10 @@ class MainWindow(QtWidgets.QMainWindow):
             for name in KNOWN_ARCHIVES:
                 actual = session.resolve_name(name)
                 if actual is not None:
+                    stage = f"Reading archive '{actual}'"
                     buffers[actual] = read_archive_bytes(session.read_file(actual))
+
+            stage = "Loading Archives / Sprites / Images tabs"
             self.archive_tab.load_archives(buffers)
             self.sprite_tab.load_archives(buffers)
             self.images_tab.load_jar(session)
@@ -314,15 +321,21 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.font_dialog.load_archives(buffers)
 
             if session.resolve_name("l") is not None:
-                self.level_model = decode_levels_bytes(session.read_file("l"))
+                stage = "Decoding levels archive '/l'"
+                si_tile_px = detect_tile_px_from_si(self._si_entries_ref())
+                self.level_model = decode_levels_bytes(session.read_file("l"), tile_px=si_tile_px)
+                stage = "Building BrickTilesetResolver (/si[8] + /l)"
                 self._rebuild_tileset_resolver()
             else:
                 self.level_model = None
                 self.tileset_resolver = None
+
+            stage = "Loading Levels / Sub-Grids / Blocks / Rules tabs"
             self._reload_level_tabs()
             self.rules_tab.load_model(self.level_model)
 
             if session.resolve_name("s") is not None:
+                stage = "Decoding strings archive '/s'"
                 strings, has_idx = decode_string_archive_bytes(session.read_file("s"))
                 self.string_tab.load_strings(strings, has_idx)
             else:
@@ -330,10 +343,22 @@ class MainWindow(QtWidgets.QMainWindow):
 
             self.dirty = False
             self.setWindowTitle(f"bbd2tools - {os.path.basename(path)}")
-            tex_status = "with /si BSprite textures" if self.tileset_resolver else "color-block mode"
+            if self.tileset_resolver is not None:
+                fmod_bits = 16 if self.tileset_resolver.sprite.fmod_offset_bytes == 2 else 8
+                tex_status = f"{self.tileset_resolver.tile_px}px tiles / {fmod_bits}-bit BSprite"
+            else:
+                tex_status = "color-block mode"
+
             self.statusBar().showMessage(f"Loaded '{path}' ({tex_status}).")
         except Exception as exc:
-            QtWidgets.QMessageBox.critical(self, "Open JAR Error", str(exc))
+            tb = traceback.format_exc()
+            print(tb)
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Critical)
+            box.setWindowTitle("Open JAR Error")
+            box.setText(f"Failed during: {stage}\n\n{exc}")
+            box.setDetailedText(tb)
+            box.exec_() if hasattr(box, "exec_") else box.exec()
 
     def action_save_jar(self) -> None:
         if self.jar_session is None:

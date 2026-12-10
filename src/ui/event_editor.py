@@ -89,6 +89,7 @@ class EventEditorDialog(QtWidgets.QDialog):
         event_data: dict[str, Any] | None = None,
         is_new: bool = False,
         max_subgrid_idx: int = 18,
+        tile_px: int = 10,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -101,6 +102,7 @@ class EventEditorDialog(QtWidgets.QDialog):
 
         self._build_ui()
         self._load_event(self._event)
+        self._tile_px = max(1, int(tile_px))
 
     def _make_spin(self, low: int, high: int, val: int = 0) -> QtWidgets.QSpinBox:
         sb = QtWidgets.QSpinBox()
@@ -521,8 +523,8 @@ class EventEditorDialog(QtWidgets.QDialog):
                 "opcode": 21 if ev_type == "star" else 20,
                 "x": x,
                 "y": y,
-                "raw_x": x * 10,
-                "raw_y": y * 10,
+                "raw_x": x * self._tile_px,
+                "raw_y": y * self._tile_px,
                 "item_id": item_id,
                 "unk1": self.item_unk1.value(),
                 "unk2": self.item_unk2.value(),

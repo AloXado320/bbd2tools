@@ -77,6 +77,7 @@ class LevelArchiveModel:
     moving_subgrids: dict[int, dict[str, Any]] = field(default_factory=dict)
     extra_modes: dict[int, dict[str, Any]] = field(default_factory=dict)
     raw_entries: list[bytes] = field(default_factory=list)
+    tile_px: int = 10
 
 
 def decode_tile_byte(raw_byte: int) -> int:
@@ -177,7 +178,7 @@ def encode_brick_properties(records: list[dict[str, Any]]) -> bytes:
     return bytes(out)
 
 
-def decode_event_stream(raw: bytes) -> list[dict[str, Any]]:
+def decode_event_stream(raw: bytes, tile_px: int = 10) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     pos = 0
     n = len(raw)
@@ -193,8 +194,8 @@ def decode_event_stream(raw: bytes) -> list[dict[str, Any]]:
             events.append({
                 "type": "star" if opcode == 21 else "powerup",
                 "opcode": opcode,
-                "x": raw_x // 10,
-                "y": raw_y // 10,
+                "x": raw_x // tile_px,
+                "y": raw_y // tile_px,
                 "raw_x": raw_x,
                 "raw_y": raw_y,
                 "item_id": item_id,
@@ -304,7 +305,7 @@ def decode_event_stream(raw: bytes) -> list[dict[str, Any]]:
     return events
 
 
-def encode_event_stream(events: list[dict[str, Any]]) -> bytes:
+def encode_event_stream(events: list[dict[str, Any]], tile_px: int = 10) -> bytes:
     out = bytearray()
     for ev in events:
         ev_type = ev.get("type")
@@ -313,8 +314,8 @@ def encode_event_stream(events: list[dict[str, Any]]) -> bytes:
             opcode = 21 if is_star else 20
             unk1 = int(ev.get("unk1", 7)) & 0xFF
             unk2 = int(ev.get("unk2", 0)) & 0xFF
-            raw_x = int(ev["x"]) * 10 if "x" in ev else int(ev.get("raw_x", 0))
-            raw_y = int(ev["y"]) * 10 if "y" in ev else int(ev.get("raw_y", 0))
+            raw_x = int(ev["x"]) * tile_px if "x" in ev else int(ev.get("raw_x", 0))
+            raw_y = int(ev["y"]) * tile_px if "y" in ev else int(ev.get("raw_y", 0))
             item_id = int(ev["item_id"])
             raw_id = item_id - (51 if is_star else 1)
             if raw_id < 0:
@@ -392,7 +393,55 @@ def encode_event_stream(events: list[dict[str, Any]]) -> bytes:
     return bytes(out)
 
 
-def decode_campaign_level(raw: bytes, level_index: int) -> dict[str, Any]:
+def detect_tile_px_from_l_entries(entries: list[bytes]) -> int:
+    """Fallback heuristic to detect tile_px (10 vs 20) from /l event streams when /si is unavailable."""
+    item_coords: list[int] = []
+    all_coords: list[int] = []
+    end = min(len(entries), CAMPAIGN_START_INDEX + CAMPAIGN_LEVEL_COUNT)
+    for idx in range(CAMPAIGN_START_INDEX, end):
+        raw = entries[idx]
+        if len(raw) < 4:
+            continue
+        w, h, nw, nm = raw[0], raw[1], raw[2], raw[3]
+        grids_end = 4 + w * h * (1 + nw + nm)
+        if len(raw) <= grids_end + 3 or raw[grids_end] in (32, 33):
+            continue
+        ev_raw = raw[grids_end + 3 :]
+        pos = 0
+        while pos < len(ev_raw):
+            op = ev_raw[pos]
+            if op in (20, 21) and pos + 9 <= len(ev_raw):
+                rx, ry = struct.unpack_from("<2h", ev_raw, pos + 2)
+                for c in (rx, ry):
+                    if c > 0:
+                        item_coords.append(c)
+                        all_coords.append(c)
+                pos += 9
+            elif op in (22, 31) and pos + 25 <= len(ev_raw):
+                rx, ry = struct.unpack_from("<2H", ev_raw, pos + 2)
+                for c in (rx, ry):
+                    if c > 0:
+                        all_coords.append(c)
+                pos += 25
+            elif op == 30 and pos + 11 <= len(ev_raw):
+                pos += 11
+            elif op == 32 and pos + 17 <= len(ev_raw):
+                pos += 17
+            elif op == 33 and pos + 15 <= len(ev_raw):
+                pos += 15
+            elif op == 8 and pos + 2 <= len(ev_raw):
+                pos += 2 + ev_raw[pos + 1] * 2
+            elif op == 1 and pos + 3 <= len(ev_raw):
+                pos += 3
+            else:
+                break
+
+    if all_coords and max(all_coords) > 250 and (not item_coords or all(c % 20 == 0 for c in item_coords[:40])):
+        return 20
+    return 10
+
+
+def decode_campaign_level(raw: bytes, level_index: int, tile_px: int = 10) -> dict[str, Any]:
     if len(raw) < 4:
         raise ValueError(f"Level {level_index} buffer too small ({len(raw)} bytes).")
 
@@ -405,28 +454,22 @@ def decode_campaign_level(raw: bytes, level_index: int) -> dict[str, Any]:
         raise ValueError(f"Level {level_index} truncated: expected >= {grids_end} bytes, got {len(raw)}.")
 
     base_grid = decode_grid(raw[4 : 4 + grid_bytes], width, height)
-
-    waves: list[list[list[int]]] = []
-    for w in range(num_waves):
-        start = 4 + grid_bytes * (1 + w)
-        waves.append(decode_grid(raw[start : start + grid_bytes], width, height))
-
-    moving_layers: list[list[list[int]]] = []
-    for m in range(num_moving):
-        start = 4 + grid_bytes * (1 + num_waves + m)
-        moving_layers.append(decode_grid(raw[start : start + grid_bytes], width, height))
+    waves = [decode_grid(raw[4 + grid_bytes * (1 + w) : 4 + grid_bytes * (2 + w)], width, height) for w in range(num_waves)]
+    moving_layers = [
+        decode_grid(raw[4 + grid_bytes * (1 + num_waves + m) : 4 + grid_bytes * (2 + num_waves + m)], width, height)
+        for m in range(num_moving)
+    ]
 
     tail_pad: list[int] = []
     events: list[dict[str, Any]] = []
     if len(raw) > grids_end:
-        # Boss 6 (world 7 boss, level 55) is read via j.i() with opcode 32 immediately at grids_end
         if raw[grids_end] in (32, 33):
-            events = decode_event_stream(raw[grids_end:])
+            events = decode_event_stream(raw[grids_end:], tile_px=tile_px)
         else:
             pad_end = min(len(raw), grids_end + 3)
             tail_pad = list(raw[grids_end:pad_end])
             if len(raw) > pad_end:
-                events = decode_event_stream(raw[pad_end:])
+                events = decode_event_stream(raw[pad_end:], tile_px=tile_px)
 
     return {
         "level_index": level_index,
@@ -442,7 +485,7 @@ def decode_campaign_level(raw: bytes, level_index: int) -> dict[str, Any]:
     }
 
 
-def encode_campaign_level(level_data: dict[str, Any]) -> bytes:
+def encode_campaign_level(level_data: dict[str, Any], tile_px: int = 10) -> bytes:
     width = int(level_data["width"])
     height = int(level_data["height"])
     base_grid = level_data["base_grid"]
@@ -453,28 +496,23 @@ def encode_campaign_level(level_data: dict[str, Any]) -> bytes:
 
     out = bytearray([width & 0xFF, height & 0xFF, len(waves) & 0xFF, len(moving_layers) & 0xFF])
     out.extend(encode_grid(base_grid, width, height))
-
     for wave_grid in waves:
         out.extend(encode_grid(wave_grid, width, height))
-
     for mov_grid in moving_layers:
         out.extend(encode_grid(mov_grid, width, height))
 
-    event_bytes = encode_event_stream(events)
+    event_bytes = encode_event_stream(events, tile_px=tile_px)
     if tail_pad:
         out.extend(bytes(tail_pad[:3]))
         out.extend(event_bytes)
     elif event_bytes:
-        # Direct mode-config streams (opcodes 32/33) have no 3-byte pad; regular streams use 3 pad bytes
         if event_bytes[0] not in (32, 33):
             out.extend(b"\x00\x00\x00")
         out.extend(event_bytes)
-
     return bytes(out)
 
 
-def decode_moving_subgrid(raw: bytes, sub_id: int) -> dict[str, Any]:
-    """Decode a moving_group sub-grid (/l[68 + sub_id]) per j.g() in j.java."""
+def decode_moving_subgrid(raw: bytes, sub_id: int, tile_px: int = 10) -> dict[str, Any]:
     if len(raw) < 4:
         raise ValueError(f"Sub-grid {sub_id} buffer too small ({len(raw)} bytes).")
     width, height = raw[0], raw[1]
@@ -484,7 +522,7 @@ def decode_moving_subgrid(raw: bytes, sub_id: int) -> dict[str, Any]:
         raise ValueError(f"Sub-grid {sub_id} truncated: {width}x{height} requires {grid_end} bytes, got {len(raw)}.")
 
     grid = decode_grid(raw[4:grid_end], width, height)
-    events = decode_event_stream(raw[grid_end:]) if len(raw) > grid_end else []
+    events = decode_event_stream(raw[grid_end:], tile_px=tile_px) if len(raw) > grid_end else []
     return {
         "subgrid_id": sub_id,
         "archive_index": MOVING_SUBGRID_START + sub_id,
@@ -496,8 +534,7 @@ def decode_moving_subgrid(raw: bytes, sub_id: int) -> dict[str, Any]:
     }
 
 
-def encode_moving_subgrid(data: dict[str, Any]) -> bytes:
-    """Encode a moving_group sub-grid JSON dictionary back to /l[68 + sub_id] binary."""
+def encode_moving_subgrid(data: dict[str, Any], tile_px: int = 10) -> bytes:
     width = int(data["width"])
     height = int(data["height"])
     pad = [int(b) & 0xFF for b in data.get("header_pad", [0, 0])]
@@ -508,12 +545,11 @@ def encode_moving_subgrid(data: dict[str, Any]) -> bytes:
     out.extend(encode_grid(data["grid"], width, height))
     events = data.get("events", [])
     if events:
-        out.extend(encode_event_stream(events))
+        out.extend(encode_event_stream(events, tile_px=tile_px))
     return bytes(out)
 
 
-def decode_extra_mode_entry(raw: bytes, entry_idx: int) -> dict[str, Any]:
-    """Decode an extra game mode grid (/l[87..90]: Survival, Duel, Brick Rush) per j.J()/j.K()/j.i()."""
+def decode_extra_mode_entry(raw: bytes, entry_idx: int, tile_px: int = 10) -> dict[str, Any]:
     if len(raw) < 4:
         raise ValueError(f"Extra mode entry {entry_idx} too small ({len(raw)} bytes).")
     width, height = raw[0], raw[1]
@@ -525,7 +561,7 @@ def decode_extra_mode_entry(raw: bytes, entry_idx: int) -> dict[str, Any]:
         )
 
     grid = decode_grid(raw[4:grid_end], width, height)
-    events = decode_event_stream(raw[grid_end:]) if len(raw) > grid_end else []
+    events = decode_event_stream(raw[grid_end:], tile_px=tile_px) if len(raw) > grid_end else []
     return {
         "archive_index": entry_idx,
         "mode_name": EXTRA_MODE_NAMES.get(entry_idx, f"Extra Mode #{entry_idx}"),
@@ -537,9 +573,8 @@ def decode_extra_mode_entry(raw: bytes, entry_idx: int) -> dict[str, Any]:
     }
 
 
-def encode_extra_mode_entry(data: dict[str, Any]) -> bytes:
-    """Encode an extra game mode JSON dictionary back to /l[87..90] binary."""
-    return encode_moving_subgrid(data)
+def encode_extra_mode_entry(data: dict[str, Any], tile_px: int = 10) -> bytes:
+    return encode_moving_subgrid(data, tile_px=tile_px)
 
 
 def decode_tileset_entry(raw: bytes) -> dict[str, Any]:
@@ -558,33 +593,32 @@ def encode_tileset_entry(data: dict[str, Any]) -> bytes:
     return bytes(out)
 
 
-def decode_levels_bytes(raw_l_archive: bytes) -> LevelArchiveModel:
-    """Decode an in-memory /l archive into a structured LevelArchiveModel."""
+def decode_levels_bytes(raw_l_archive: bytes, tile_px: int | None = None) -> LevelArchiveModel:
     entries = read_archive_bytes(raw_l_archive)
     if len(entries) < CAMPAIGN_START_INDEX + CAMPAIGN_LEVEL_COUNT:
         raise ValueError(f"Expected at least 66 entries in /l archive, got {len(entries)}.")
 
+    resolved_tile_px = tile_px if tile_px is not None else detect_tile_px_from_l_entries(entries)
     brick_attrs = decode_brick_attributes(entries[0]) if entries[0] else []
     brick_props = decode_brick_properties(entries[1]) if entries[1] else []
 
-    levels: list[dict[str, Any]] = []
-    for lvl_idx in range(CAMPAIGN_LEVEL_COUNT):
-        raw = entries[CAMPAIGN_START_INDEX + lvl_idx]
-        levels.append(decode_campaign_level(raw, lvl_idx))
+    levels = [
+        decode_campaign_level(entries[CAMPAIGN_START_INDEX + lvl_idx], lvl_idx, tile_px=resolved_tile_px)
+        for lvl_idx in range(CAMPAIGN_LEVEL_COUNT)
+    ]
 
     tileset_map = None
     if len(entries) > TILESET_MAP_INDEX and entries[TILESET_MAP_INDEX]:
         tileset_map = decode_tileset_entry(entries[TILESET_MAP_INDEX])
 
     moving_subgrids: dict[int, dict[str, Any]] = {}
-    sub_limit = min(MOVING_SUBGRID_END, len(entries))
-    for entry_idx in range(MOVING_SUBGRID_START, sub_limit):
+    for entry_idx in range(MOVING_SUBGRID_START, min(MOVING_SUBGRID_END, len(entries))):
         raw = entries[entry_idx]
         if not raw:
             continue
         sub_id = entry_idx - MOVING_SUBGRID_START
         try:
-            moving_subgrids[sub_id] = decode_moving_subgrid(raw, sub_id)
+            moving_subgrids[sub_id] = decode_moving_subgrid(raw, sub_id, tile_px=resolved_tile_px)
         except ValueError:
             continue
 
@@ -592,7 +626,7 @@ def decode_levels_bytes(raw_l_archive: bytes) -> LevelArchiveModel:
     for entry_idx in sorted(EXTRA_MODE_NAMES.keys()):
         if entry_idx < len(entries) and entries[entry_idx]:
             try:
-                extra_modes[entry_idx] = decode_extra_mode_entry(entries[entry_idx], entry_idx)
+                extra_modes[entry_idx] = decode_extra_mode_entry(entries[entry_idx], entry_idx, tile_px=resolved_tile_px)
             except ValueError:
                 continue
 
@@ -604,17 +638,18 @@ def decode_levels_bytes(raw_l_archive: bytes) -> LevelArchiveModel:
         moving_subgrids=moving_subgrids,
         extra_modes=extra_modes,
         raw_entries=list(entries),
+        tile_px=resolved_tile_px,
     )
 
 
 def encode_levels_bytes(model: LevelArchiveModel) -> bytes:
-    """Serialize an updated LevelArchiveModel back into a binary /l archive buffer."""
+    tp = model.tile_px
     payloads = list(model.raw_entries)
     payloads[0] = encode_brick_attributes(model.brick_attributes)
     payloads[1] = encode_brick_properties(model.brick_properties)
 
     for lvl_idx, lvl_data in enumerate(model.levels):
-        payloads[CAMPAIGN_START_INDEX + lvl_idx] = encode_campaign_level(lvl_data)
+        payloads[CAMPAIGN_START_INDEX + lvl_idx] = encode_campaign_level(lvl_data, tile_px=tp)
 
     if model.tileset_map is not None and len(payloads) > TILESET_MAP_INDEX:
         payloads[TILESET_MAP_INDEX] = encode_tileset_entry(model.tileset_map)
@@ -622,11 +657,11 @@ def encode_levels_bytes(model: LevelArchiveModel) -> bytes:
     for sub_id, sub_data in model.moving_subgrids.items():
         entry_idx = MOVING_SUBGRID_START + sub_id
         if 0 <= entry_idx < len(payloads):
-            payloads[entry_idx] = encode_moving_subgrid(sub_data)
+            payloads[entry_idx] = encode_moving_subgrid(sub_data, tile_px=tp)
 
     for entry_idx, mode_data in model.extra_modes.items():
         if 0 <= entry_idx < len(payloads):
-            payloads[entry_idx] = encode_extra_mode_entry(mode_data)
+            payloads[entry_idx] = encode_extra_mode_entry(mode_data, tile_px=tp)
 
     return write_archive_bytes(payloads)
 

@@ -631,6 +631,10 @@ class SpriteEditorTab(QtWidgets.QWidget):
         alpha_bytes = entries[self._alpha_entry] if self._alpha_entry is not None else None
         self._sprite = BSprite(entries[self._current_entry], alpha_map=alpha_bytes)
 
+        lo, hi = self._sprite._fmod_offset_limits()
+        self.spin_fmod_ox.setRange(lo, hi)
+        self.spin_fmod_oy.setRange(lo, hi)
+
         self.chk_apply_alpha.blockSignals(True)
         self.chk_alpha_mask.blockSignals(True)
         self.chk_apply_alpha.setChecked(self._alpha_entry is not None)

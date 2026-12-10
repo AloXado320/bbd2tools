@@ -11,6 +11,7 @@ from Qt import QtCore, QtGui, QtWidgets
 from src.jar_io import JarSession
 from src.level_codec import LevelArchiveModel, decode_grid
 from src.sprite_loader import BrickTilesetResolver
+from src.ui.event_editor import EventEditorDialog
 from src.ui.level_canvas import LevelCanvasWidget, fallback_color_for_tile
 from src.ui.level_inspector import LevelInspectorPanel
 from src.ui.level_palette import LevelPalettePanel
@@ -89,6 +90,11 @@ class LevelEditorTab(QtWidgets.QWidget):
         self.chk_moving.toggled.connect(self._on_view_options_changed)
         row2.addWidget(self.chk_moving)
 
+        self.chk_guides = QtWidgets.QCheckBox("Guides")
+        self.chk_guides.setChecked(True)
+        self.chk_guides.toggled.connect(self._on_view_options_changed)
+        row2.addWidget(self.chk_guides)
+
         self.chk_ids = QtWidgets.QCheckBox("Tile IDs")
         self.chk_ids.setChecked(False)
         self.chk_ids.toggled.connect(self._on_view_options_changed)
@@ -118,9 +124,13 @@ class LevelEditorTab(QtWidgets.QWidget):
         self.inspector_panel = LevelInspectorPanel()
         self.inspector_panel.raw_tile_changed.connect(self._on_inspector_tile_changed)
         self.inspector_panel.event_applied.connect(self._on_apply_cell_event)
+        self.inspector_panel.event_selected.connect(self.canvas.set_selected_event)
+        self.inspector_panel.event_add_requested.connect(self._on_add_event)
+        self.inspector_panel.event_edit_requested.connect(self._on_edit_event)
+        self.inspector_panel.event_delete_requested.connect(self._on_delete_event)
         splitter.addWidget(self.inspector_panel)
 
-        splitter.setSizes([205, 375, 200])
+        splitter.setSizes([205, 370, 205])
         layout.addWidget(splitter, 1)
 
     def load_data(
@@ -164,6 +174,11 @@ class LevelEditorTab(QtWidgets.QWidget):
         if not self._level_model or self.level_combo.count() == 0:
             return None
         return self._level_model.levels[int(self.level_combo.currentData())]
+
+    def _max_subgrid_index(self) -> int:
+        if self._level_model is None:
+            return 18
+        return max(0, len(self._level_model.raw_entries) - 69)
 
     def _resolved_palette_for_world(self, world_idx: int) -> int:
         selected = self.palette_combo.currentData()
@@ -262,6 +277,17 @@ class LevelEditorTab(QtWidgets.QWidget):
 
         return overlays
 
+    def _refresh_canvas_events(self, select_row: int = -1) -> None:
+        lvl = self._current_level()
+        if lvl is None:
+            return
+        events = lvl.get("events", [])
+        kind, _ = self.layer_combo.currentData() if self.layer_combo.count() > 0 else ("base", 0)
+        self.canvas.events = events
+        self.canvas.moving_overlays = self._build_moving_group_overlays(lvl) if kind == "base" else []
+        self.inspector_panel.update_events_list(events, select_row=select_row)
+        self.canvas.update()
+
     def _on_level_selected(self, _: int) -> None:
         lvl = self._current_level()
         if lvl is None:
@@ -318,6 +344,7 @@ class LevelEditorTab(QtWidgets.QWidget):
     def _on_view_options_changed(self, _: bool) -> None:
         self.canvas.show_background = self.chk_bg.isChecked()
         self.canvas.show_moving_groups = self.chk_moving.isChecked()
+        self.canvas.show_event_guides = self.chk_guides.isChecked()
         self.canvas.show_tile_ids = self.chk_ids.isChecked()
         self.canvas.update()
 
@@ -361,7 +388,7 @@ class LevelEditorTab(QtWidgets.QWidget):
         ]
 
         if ev_type in ("powerup", "star"):
-            events.append({
+            new_ev = {
                 "type": ev_type,
                 "opcode": 21 if ev_type == "star" else 20,
                 "x": col,
@@ -371,12 +398,76 @@ class LevelEditorTab(QtWidgets.QWidget):
                 "item_id": item_id,
                 "unk1": 7,
                 "unk2": 0,
-            })
+            }
+            # Insert before any raw_tail entry so opcode stream stays valid
+            insert_at = next((i for i, e in enumerate(events) if e.get("type") == "raw_tail"), len(events))
+            events.insert(insert_at, new_ev)
 
         lvl["events"] = events
-        self.inspector_panel.update_events_list(events)
-        self.canvas.update()
+        self._refresh_canvas_events()
         self.modified.emit()
+
+    def _on_add_event(self) -> None:
+        lvl = self._current_level()
+        if lvl is None:
+            QtWidgets.QMessageBox.information(self, "No Level Loaded", "Open a JAR file first.")
+            return
+
+        dlg = EventEditorDialog(is_new=True, max_subgrid_idx=self._max_subgrid_index(), parent=self)
+        res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
+        if res != QtWidgets.QDialog.Accepted:
+            return
+
+        new_ev = dlg.get_event()
+        events = lvl.setdefault("events", [])
+        if new_ev.get("type") == "raw_tail":
+            events.append(new_ev)
+            new_idx = len(events) - 1
+        else:
+            insert_at = next((i for i, e in enumerate(events) if e.get("type") == "raw_tail"), len(events))
+            events.insert(insert_at, new_ev)
+            new_idx = insert_at
+
+        self._refresh_canvas_events(select_row=new_idx)
+        self.modified.emit()
+        self.status_message.emit(f"Added '{new_ev['type']}' event to Level {lvl['level_index']:02d}.")
+
+    def _on_edit_event(self, row: int) -> None:
+        lvl = self._current_level()
+        if lvl is None:
+            return
+        events = lvl.get("events", [])
+        if not (0 <= row < len(events)):
+            return
+
+        dlg = EventEditorDialog(
+            event_data=events[row],
+            is_new=False,
+            max_subgrid_idx=self._max_subgrid_index(),
+            parent=self,
+        )
+        res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
+        if res != QtWidgets.QDialog.Accepted:
+            return
+
+        events[row] = dlg.get_event()
+        self._refresh_canvas_events(select_row=row)
+        self.modified.emit()
+        self.status_message.emit(f"Updated '{events[row]['type']}' event.")
+
+    def _on_delete_event(self, row: int) -> None:
+        lvl = self._current_level()
+        if lvl is None:
+            return
+        events = lvl.get("events", [])
+        if not (0 <= row < len(events)):
+            return
+
+        removed = events.pop(row)
+        next_sel = min(row, len(events) - 1)
+        self._refresh_canvas_events(select_row=next_sel)
+        self.modified.emit()
+        self.status_message.emit(f"Deleted '{removed.get('type', 'event')}' event.")
 
     def action_export_level_json(self) -> None:
         lvl = self._current_level()

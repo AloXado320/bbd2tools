@@ -50,7 +50,7 @@ def _event_xy(event) -> tuple[int, int]:
 
 
 class LevelCanvasWidget(QtWidgets.QWidget):
-    """Interactive level grid canvas (1x default scale, multi-cell stamping, ghost preview)."""
+    """Interactive level grid canvas (1x default scale, multi-cell stamping, event guides)."""
 
     cell_selected = QtCore.Signal(int, int)
     brick_picked = QtCore.Signal(int, int, int)
@@ -69,7 +69,9 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         self.bg_pixmap: QtGui.QPixmap = QtGui.QPixmap()
         self.show_background: bool = True
         self.show_moving_groups: bool = True
+        self.show_event_guides: bool = True
         self.show_tile_ids: bool = False
+        self.selected_event_idx: int = -1
         self.active_tile_id: int = 0
         self.stamp_w: int = 1
         self.stamp_h: int = 1
@@ -90,6 +92,10 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         self.active_tile_id = tile_id
         self.stamp_w = max(1, stamp_w)
         self.stamp_h = max(1, stamp_h)
+        self.update()
+
+    def set_selected_event(self, event_idx: int) -> None:
+        self.selected_event_idx = event_idx
         self.update()
 
     def _update_canvas_size(self) -> None:
@@ -120,7 +126,6 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         self.update()
 
     def find_brick_covering(self, col: int, row: int) -> tuple[int, int, int, int, int] | None:
-        """Return (col, row, tile_id, span_w, span_h) of the resolved brick covering (col, row)."""
         if self.tileset_resolver is None or not self.grid:
             return None
         for b_col, b_row, b_tid, b_w, b_h in self.tileset_resolver.extract_bricks_from_grid(self.grid):
@@ -299,6 +304,49 @@ class LevelCanvasWidget(QtWidgets.QWidget):
             painter.setPen(QtGui.QColor("#FFFFFF"))
             painter.drawText(rx + 1, ry, rw - 2, rh, QtCore.Qt.AlignCenter, str(tile_id))
 
+    def _draw_event_guides(self, painter: QtGui.QPainter) -> None:
+        """Render visual overlays for waypoint_path, boss_spawn, minigame_config, and moving_group anchors."""
+        sf = self.scale_factor
+        r = max(3, 3 * sf)
+
+        for idx, ev in enumerate(self.events):
+            ev_type = ev.get("type")
+            is_sel = idx == self.selected_event_idx
+
+            if ev_type == "waypoint_path":
+                vals = ev.get("values", [])
+                if len(vals) >= 11:
+                    pts = [(int(vals[3 + i * 2]) * sf, int(vals[4 + i * 2]) * sf) for i in range(4)]
+                    color = QtGui.QColor("#FFFFFF") if is_sel else QtGui.QColor("#66FF66")
+                    painter.setPen(QtGui.QPen(color, 2 if is_sel else 1, QtCore.Qt.DashLine))
+                    for i in range(3):
+                        painter.drawLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
+                    if len(vals) > 11 and vals[11] == 1:
+                        painter.drawLine(pts[3][0], pts[3][1], pts[0][0], pts[0][1])
+                    painter.setPen(QtGui.QPen(color, 1))
+                    for i, (px, py) in enumerate(pts):
+                        painter.drawEllipse(px - r, py - r, r * 2, r * 2)
+                        painter.drawText(px + r + 2, py + 4, f"P{i}")
+
+            elif ev_type in ("boss_spawn", "minigame_config"):
+                px = int(ev.get("x", 0)) * sf
+                py = int(ev.get("y", 0)) * sf
+                color = QtGui.QColor("#FFFFFF") if is_sel else QtGui.QColor("#FF5252")
+                painter.setPen(QtGui.QPen(color, 2 if is_sel else 1))
+                painter.drawLine(px - r * 2, py, px + r * 2, py)
+                painter.drawLine(px, py - r * 2, px, py + r * 2)
+                painter.drawEllipse(px - r, py - r, r * 2, r * 2)
+                tag = "BOSS" if ev_type == "boss_spawn" else "MG"
+                painter.drawText(px + r + 2, py - 2, tag)
+
+            elif ev_type == "moving_group":
+                px = int(ev.get("x", 0)) * sf
+                py = int(ev.get("y", 0)) * sf
+                color = QtGui.QColor("#FFFFFF") if is_sel else QtGui.QColor("#FFB74D")
+                painter.setPen(QtGui.QPen(color, 2 if is_sel else 1))
+                painter.drawLine(px - r, py - r, px + r, py + r)
+                painter.drawLine(px - r, py + r, px + r, py - r)
+
     def paintEvent(self, event) -> None:
         painter = QtGui.QPainter(self)
         painter.fillRect(self.rect(), QtGui.QColor("#14171D"))
@@ -354,15 +402,22 @@ class LevelCanvasWidget(QtWidgets.QWidget):
 
         # Power-up & Star event markers
         pen_w = 1 if self.scale_factor == 1 else 2
-        for ev in self.events:
+        for idx, ev in enumerate(self.events):
             if ev.get("type") not in ("powerup", "star"):
                 continue
             ec = int(ev.get("x", -1))
             er = int(ev.get("y", -1))
             if 0 <= ec < width and 0 <= er < height:
-                badge_color = QtGui.QColor("#FFD700") if ev["type"] == "star" else QtGui.QColor("#00E5FF")
+                if idx == self.selected_event_idx:
+                    badge_color = QtGui.QColor("#FFFFFF")
+                else:
+                    badge_color = QtGui.QColor("#FFD700") if ev["type"] == "star" else QtGui.QColor("#00E5FF")
                 painter.setPen(QtGui.QPen(badge_color, pen_w))
                 painter.drawRect(ec * cs + 1, er * cs + 1, cs - 2, cs - 2)
+
+        # Waypoint paths, boss spawns, and moving group anchors
+        if self.show_event_guides:
+            self._draw_event_guides(painter)
 
         # Ghost stamp preview under cursor
         if self.hover_cell is not None and not self._painting:

@@ -2,16 +2,13 @@ from __future__ import annotations
 
 import sys
 
-try:
-    from PySide6.QtWidgets import QApplication
-except ImportError:
-    from PySide2.QtWidgets import QApplication
+from Qt import QtWidgets
 
-from src.ui_main import MainWindow
+from src.ui.ui_main import MainWindow
 
 
 def main() -> int:
-    app = QApplication(sys.argv)
+    app = QtWidgets.QApplication(sys.argv)
     window = MainWindow()
     window.show()
     return app.exec_() if hasattr(app, "exec_") else app.exec()

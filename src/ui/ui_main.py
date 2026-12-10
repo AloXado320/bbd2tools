@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import os
+
+from Qt import QtGui, QtWidgets
+
+from parser import read_archive_bytes, write_archive_bytes
+from src.jar_io import JarSession
+from src.level_codec import LevelArchiveModel, decode_levels_bytes, encode_levels_bytes
+from src.sprite_loader import BrickTilesetResolver
+from src.string_codec import decode_string_archive_bytes, encode_string_archive_bytes
+from src.ui.ui_archive import ArchiveManagerTab
+from src.ui.ui_level import LevelEditorTab
+from src.ui.ui_string import StringEditorTab
+
+
+KNOWN_ARCHIVES = ("snd", "l", "s", "sm", "sb", "si", "d1")
+QAction = getattr(QtGui, "QAction", None) or QtWidgets.QAction
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    """Block Breaker Deluxe 2 All-in-One Modding Suite."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Block Breaker Deluxe 2 - Modding Studio (bbd2tools)")
+        self.setMinimumSize(800, 600)
+        self.resize(900, 640)
+
+        self.jar_session: JarSession | None = None
+        self.level_model: LevelArchiveModel | None = None
+        self.tileset_resolver: BrickTilesetResolver | None = None
+        self.dirty: bool = False
+
+        self._build_menu()
+        self._build_ui()
+
+    def _build_menu(self) -> None:
+        menu_bar = self.menuBar()
+        file_menu = menu_bar.addMenu("&File")
+
+        open_act = QAction("&Open JAR...", self)
+        open_act.setShortcut("Ctrl+O")
+        open_act.triggered.connect(self.action_open_jar)
+        file_menu.addAction(open_act)
+
+        save_act = QAction("&Save JAR As...", self)
+        save_act.setShortcut("Ctrl+S")
+        save_act.triggered.connect(self.action_save_jar)
+        file_menu.addAction(save_act)
+
+        file_menu.addSeparator()
+
+        exit_act = QAction("E&xit", self)
+        exit_act.triggered.connect(self.close)
+        file_menu.addAction(exit_act)
+
+    def _build_ui(self) -> None:
+        self.tabs = QtWidgets.QTabWidget()
+        self.setCentralWidget(self.tabs)
+
+        self.level_tab = LevelEditorTab()
+        self.level_tab.modified.connect(self._mark_dirty)
+        self.level_tab.status_message.connect(self.statusBar().showMessage)
+        self.tabs.addTab(self.level_tab, "Level Editor (/l)")
+
+        self.string_tab = StringEditorTab()
+        self.string_tab.modified.connect(self._mark_dirty)
+        self.string_tab.status_message.connect(self.statusBar().showMessage)
+        self.tabs.addTab(self.string_tab, "String Editor (/s)")
+
+        self.archive_tab = ArchiveManagerTab()
+        self.archive_tab.modified.connect(self._mark_dirty)
+        self.archive_tab.archive_entry_replaced.connect(self._on_archive_entry_replaced)
+        self.archive_tab.status_message.connect(self.statusBar().showMessage)
+        self.tabs.addTab(self.archive_tab, "Archive Manager")
+
+        self.statusBar().showMessage("Ready. Use File -> Open JAR... to load a game JAR.")
+
+    def _mark_dirty(self) -> None:
+        self.dirty = True
+
+    def _rebuild_tileset_resolver(self) -> None:
+        self.tileset_resolver = None
+        if self.jar_session is None or self.level_model is None:
+            return
+        si_name = self.jar_session.resolve_name("si")
+        if si_name is None:
+            return
+        si_entries = self.archive_tab.archive_buffers.get(si_name)
+        if not si_entries:
+            si_entries = read_archive_bytes(self.jar_session.read_file(si_name))
+        if si_entries:
+            self.tileset_resolver = BrickTilesetResolver(
+                si_entries=si_entries,
+                brick_attributes=self.level_model.brick_attributes,
+                brick_properties=self.level_model.brick_properties,
+                tileset_map=self.level_model.tileset_map,
+            )
+
+    def _on_archive_entry_replaced(self, archive_name: str, _: int) -> None:
+        logical = archive_name.lstrip("/")
+        payloads = self.archive_tab.archive_buffers.get(archive_name)
+        if payloads is None:
+            return
+
+        if logical == "l":
+            self.level_model = decode_levels_bytes(write_archive_bytes(payloads))
+            self._rebuild_tileset_resolver()
+            self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
+        elif logical == "si" and self.level_model is not None:
+            self._rebuild_tileset_resolver()
+            self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
+        elif logical == "s":
+            strings, has_idx = decode_string_archive_bytes(write_archive_bytes(payloads))
+            self.string_tab.load_strings(strings, has_idx)
+
+    def action_open_jar(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open Block Breaker Deluxe 2 JAR", "", "JAR Archives (*.jar);;All Files (*)"
+        )
+        if not path:
+            return
+
+        try:
+            session = JarSession(path)
+            self.jar_session = session
+
+            buffers: dict[str, list[bytes]] = {}
+            for name in KNOWN_ARCHIVES:
+                actual = session.resolve_name(name)
+                if actual is not None:
+                    buffers[actual] = read_archive_bytes(session.read_file(actual))
+            self.archive_tab.load_archives(buffers)
+
+            if session.resolve_name("l") is not None:
+                self.level_model = decode_levels_bytes(session.read_file("l"))
+                self._rebuild_tileset_resolver()
+            else:
+                self.level_model = None
+                self.tileset_resolver = None
+            self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
+
+            if session.resolve_name("s") is not None:
+                strings, has_idx = decode_string_archive_bytes(session.read_file("s"))
+                self.string_tab.load_strings(strings, has_idx)
+            else:
+                self.string_tab.load_strings([], False)
+
+            self.dirty = False
+            self.setWindowTitle(f"bbd2tools - {os.path.basename(path)}")
+            tex_status = "with /si BSprite textures" if self.tileset_resolver else "color-block mode"
+            self.statusBar().showMessage(f"Loaded '{path}' ({tex_status}).")
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "Open JAR Error", str(exc))
+
+    def action_save_jar(self) -> None:
+        if self.jar_session is None:
+            QtWidgets.QMessageBox.information(self, "No JAR Loaded", "Please open a .jar file first.")
+            return
+
+        out_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save Modified JAR", self.jar_session.jar_path, "JAR Archives (*.jar)"
+        )
+        if not out_path:
+            return
+
+        try:
+            for archive_name, payloads in self.archive_tab.archive_buffers.items():
+                self.jar_session.write_file(archive_name, write_archive_bytes(payloads))
+
+            if self.level_model is not None and self.jar_session.resolve_name("l") is not None:
+                self.jar_session.write_file("l", encode_levels_bytes(self.level_model))
+
+            if self.string_tab.strings_list and self.jar_session.resolve_name("s") is not None:
+                self.jar_session.write_file(
+                    "s",
+                    encode_string_archive_bytes(
+                        self.string_tab.strings_list,
+                        include_index_table=self.string_tab.has_index_table,
+                    ),
+                )
+
+            stripped = self.jar_session.save_jar(out_path, strip_signatures=True)
+            self.dirty = False
+            msg = f"Saved JAR to '{out_path}'."
+            if stripped:
+                msg += f" Stripped old signatures: {', '.join(stripped)}."
+            self.statusBar().showMessage(msg)
+            QtWidgets.QMessageBox.information(self, "JAR Saved", msg)
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "Save JAR Error", str(exc))

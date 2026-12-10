@@ -1,0 +1,387 @@
+from __future__ import annotations
+
+from typing import Any
+
+from Qt import QtCore, QtGui, QtWidgets
+
+from src.sprite_loader import BrickTilesetResolver
+
+
+MATERIAL_COLORS: dict[int, QtGui.QColor] = {
+    0: QtGui.QColor("#4A90E2"),
+    1: QtGui.QColor("#50E3C2"),
+    2: QtGui.QColor("#F5A623"),
+    3: QtGui.QColor("#9B9B9B"),
+    4: QtGui.QColor("#7ED321"),
+    5: QtGui.QColor("#B8E986"),
+    6: QtGui.QColor("#BD10E0"),
+    7: QtGui.QColor("#9013FE"),
+    8: QtGui.QColor("#D0021B"),
+    9: QtGui.QColor("#FF6F61"),
+    10: QtGui.QColor("#F8E71C"),
+    11: QtGui.QColor("#8B572A"),
+    12: QtGui.QColor("#417505"),
+    13: QtGui.QColor("#FF9F1C"),
+    14: QtGui.QColor("#2EC4B6"),
+    15: QtGui.QColor("#E71D36"),
+}
+
+
+def fallback_color_for_tile(tile_id: int, attrs_map: dict[int, dict[str, int]]) -> QtGui.QColor:
+    if tile_id <= 0:
+        return QtGui.QColor("#1E222A")
+    info = attrs_map.get(tile_id)
+    if not info:
+        hue = (tile_id * 37) % 360
+        return QtGui.QColor.fromHsv(hue, 180, 210)
+    mat = info.get("material_type", 0)
+    var = info.get("shape_variant", 0)
+    base = QtGui.QColor(MATERIAL_COLORS.get(mat, QtGui.QColor("#6C7A89")))
+    hue = (base.hue() + var * 11) % 360 if base.hue() >= 0 else 0
+    val = max(115, min(245, base.value() - (var % 4) * 14))
+    return QtGui.QColor.fromHsv(hue, base.saturation(), val)
+
+
+def _event_xy(event) -> tuple[int, int]:
+    if hasattr(event, "position"):
+        pt = event.position()
+        return int(pt.x()), int(pt.y())
+    return int(event.x()), int(event.y())
+
+
+class LevelCanvasWidget(QtWidgets.QWidget):
+    """Interactive level grid canvas (1x default scale, multi-cell stamping, ghost preview)."""
+
+    cell_selected = QtCore.Signal(int, int)
+    brick_picked = QtCore.Signal(int, int, int)
+    grid_modified = QtCore.Signal()
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.scale_factor: int = 1
+        self.cell_size: int = 10
+        self.grid: list[list[int]] = []
+        self.events: list[dict[str, Any]] = []
+        self.moving_overlays: list[tuple[float, float, int, int, int]] = []
+        self.attrs_map: dict[int, dict[str, int]] = {}
+        self.tileset_resolver: BrickTilesetResolver | None = None
+        self.active_palette: int = 0
+        self.bg_pixmap: QtGui.QPixmap = QtGui.QPixmap()
+        self.show_background: bool = True
+        self.show_moving_groups: bool = True
+        self.show_tile_ids: bool = False
+        self.active_tile_id: int = 0
+        self.stamp_w: int = 1
+        self.stamp_h: int = 1
+        self.selected_cell: tuple[int, int] | None = None
+        self.hover_cell: tuple[int, int] | None = None
+        self._painting: bool = False
+        self._erase_mode: bool = False
+        self._last_stamp_rect: tuple[int, int, int, int] | None = None
+        self.setMouseTracking(True)
+
+    def set_scale(self, factor: int) -> None:
+        self.scale_factor = max(1, min(8, factor))
+        self.cell_size = 10 * self.scale_factor
+        self._update_canvas_size()
+        self.update()
+
+    def set_brush(self, tile_id: int, stamp_w: int, stamp_h: int) -> None:
+        self.active_tile_id = tile_id
+        self.stamp_w = max(1, stamp_w)
+        self.stamp_h = max(1, stamp_h)
+        self.update()
+
+    def _update_canvas_size(self) -> None:
+        height = len(self.grid)
+        width = len(self.grid[0]) if height > 0 else 0
+        self.setMinimumSize(max(230, width * self.cell_size + 2), max(200, height * self.cell_size + 2))
+        self.resize(self.minimumSize())
+
+    def set_level_view(
+        self,
+        grid: list[list[int]],
+        events: list[dict[str, Any]],
+        attrs_map: dict[int, dict[str, int]],
+        resolver: BrickTilesetResolver | None = None,
+        bg_pixmap: QtGui.QPixmap | None = None,
+        palette_idx: int = 0,
+        moving_overlays: list[tuple[float, float, int, int, int]] | None = None,
+    ) -> None:
+        self.grid = grid
+        self.events = events
+        self.attrs_map = attrs_map
+        self.tileset_resolver = resolver
+        self.bg_pixmap = bg_pixmap if bg_pixmap is not None else QtGui.QPixmap()
+        self.active_palette = palette_idx
+        self.moving_overlays = moving_overlays if moving_overlays is not None else []
+        self._last_stamp_rect = None
+        self._update_canvas_size()
+        self.update()
+
+    def find_brick_covering(self, col: int, row: int) -> tuple[int, int, int, int, int] | None:
+        """Return (col, row, tile_id, span_w, span_h) of the resolved brick covering (col, row)."""
+        if self.tileset_resolver is None or not self.grid:
+            return None
+        for b_col, b_row, b_tid, b_w, b_h in self.tileset_resolver.extract_bricks_from_grid(self.grid):
+            if b_col <= col < b_col + b_w and b_row <= row < b_row + b_h:
+                return (b_col, b_row, b_tid, b_w, b_h)
+        return None
+
+    def _cell_at_pos(self, x: int, y: int) -> tuple[int, int] | None:
+        if not self.grid or not self.grid[0]:
+            return None
+        col = x // self.cell_size
+        row = y // self.cell_size
+        if 0 <= row < len(self.grid) and 0 <= col < len(self.grid[0]):
+            return col, row
+        return None
+
+    def _clamped_stamp_origin(self, col: int, row: int) -> tuple[int, int]:
+        height = len(self.grid)
+        width = len(self.grid[0])
+        c = max(0, min(col, max(0, width - self.stamp_w)))
+        r = max(0, min(row, max(0, height - self.stamp_h)))
+        return c, r
+
+    def _clear_overlapping_bricks(self, x0: int, y0: int, w: int, h: int) -> bool:
+        changed = False
+        height = len(self.grid)
+        width = len(self.grid[0])
+
+        if self.tileset_resolver is not None:
+            for b_col, b_row, _, b_w, b_h in self.tileset_resolver.extract_bricks_from_grid(self.grid):
+                overlaps = not (b_col + b_w <= x0 or x0 + w <= b_col or b_row + b_h <= y0 or y0 + h <= b_row)
+                if not overlaps:
+                    continue
+                for ry in range(b_row, min(height, b_row + b_h)):
+                    for cx in range(b_col, min(width, b_col + b_w)):
+                        if self.grid[ry][cx] != 0:
+                            self.grid[ry][cx] = 0
+                            changed = True
+
+        for ry in range(max(0, y0), min(height, y0 + h)):
+            for cx in range(max(0, x0), min(width, x0 + w)):
+                if self.grid[ry][cx] != 0:
+                    self.grid[ry][cx] = 0
+                    changed = True
+
+        return changed
+
+    def _apply_erase(self, col: int, row: int) -> None:
+        if self._clear_overlapping_bricks(col, row, 1, 1):
+            self.grid_modified.emit()
+            self.update()
+
+    def _apply_stamp(self, col: int, row: int) -> None:
+        if self.active_tile_id <= 0:
+            self._apply_erase(col, row)
+            self._last_stamp_rect = (col, row, 1, 1)
+            return
+
+        height = len(self.grid)
+        width = len(self.grid[0])
+        ox, oy = self._clamped_stamp_origin(col, row)
+
+        if self.tileset_resolver is not None:
+            stamp_mat = self.tileset_resolver.build_brick_stamp(self.active_tile_id, self.stamp_w, self.stamp_h)
+        else:
+            stamp_mat = [[self.active_tile_id]]
+
+        sh = len(stamp_mat)
+        sw = len(stamp_mat[0]) if sh > 0 else 1
+        if ox + sw > width or oy + sh > height:
+            return
+
+        changed = self._clear_overlapping_bricks(ox, oy, sw, sh)
+        for dy in range(sh):
+            for dx in range(sw):
+                val = stamp_mat[dy][dx]
+                if self.grid[oy + dy][ox + dx] != val:
+                    self.grid[oy + dy][ox + dx] = val
+                    changed = True
+
+        self._last_stamp_rect = (ox, oy, sw, sh)
+        if changed:
+            self.grid_modified.emit()
+            self.update()
+
+    def mousePressEvent(self, event) -> None:
+        mx, my = _event_xy(event)
+        cell = self._cell_at_pos(mx, my)
+        if cell is None:
+            return
+        col, row = cell
+        self.selected_cell = (col, row)
+        self.hover_cell = (col, row)
+        self.cell_selected.emit(col, row)
+
+        if event.button() == QtCore.Qt.LeftButton:
+            self._painting = True
+            self._erase_mode = False
+            self._last_stamp_rect = None
+            self._apply_stamp(col, row)
+        elif event.button() == QtCore.Qt.RightButton:
+            self._painting = True
+            self._erase_mode = True
+            self._last_stamp_rect = None
+            self._apply_erase(col, row)
+        elif event.button() == QtCore.Qt.MiddleButton:
+            hit = self.find_brick_covering(col, row)
+            if hit is not None:
+                _, _, b_tid, b_w, b_h = hit
+                self.brick_picked.emit(b_tid, b_w, b_h)
+            else:
+                self.brick_picked.emit(0, 1, 1)
+
+    def mouseMoveEvent(self, event) -> None:
+        mx, my = _event_xy(event)
+        cell = self._cell_at_pos(mx, my)
+        if cell != self.hover_cell:
+            self.hover_cell = cell
+            self.update()
+
+        if not self._painting or cell is None:
+            return
+
+        col, row = cell
+        self.selected_cell = (col, row)
+        self.cell_selected.emit(col, row)
+
+        if self._erase_mode or self.active_tile_id <= 0:
+            self._apply_erase(col, row)
+            return
+
+        if self._last_stamp_rect is not None and (self.stamp_w > 1 or self.stamp_h > 1):
+            lx, ly, lw, lh = self._last_stamp_rect
+            if lx <= col < lx + lw and ly <= row < ly + lh:
+                return
+
+        self._apply_stamp(col, row)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._painting = False
+        self._last_stamp_rect = None
+
+    def leaveEvent(self, event) -> None:
+        self.hover_cell = None
+        self.update()
+
+    def _draw_brick_at(
+        self,
+        painter: QtGui.QPainter,
+        rx: int,
+        ry: int,
+        tile_id: int,
+        span_w: int,
+        span_h: int,
+    ) -> None:
+        rw = span_w * self.cell_size
+        rh = span_h * self.cell_size
+        render = None
+
+        if self.tileset_resolver is not None:
+            render = self.tileset_resolver.get_brick_render(tile_id, span_w, span_h, self.active_palette)
+
+        if render is not None and not render.pixmap.isNull():
+            draw_x = rx + (render.offset_x * self.scale_factor)
+            draw_y = ry + (render.offset_y * self.scale_factor)
+            draw_w = render.native_w * self.scale_factor
+            draw_h = render.native_h * self.scale_factor
+            painter.drawPixmap(draw_x, draw_y, draw_w, draw_h, render.pixmap)
+        else:
+            fill_color = fallback_color_for_tile(tile_id, self.attrs_map)
+            painter.fillRect(rx, ry, rw, rh, fill_color)
+            painter.setPen(QtGui.QPen(QtGui.QColor("#22262E"), 1))
+            painter.drawRect(rx, ry, rw, rh)
+
+        if self.show_tile_ids or render is None or render.pixmap.isNull():
+            painter.setPen(QtGui.QColor("#FFFFFF"))
+            painter.drawText(rx + 1, ry, rw - 2, rh, QtCore.Qt.AlignCenter, str(tile_id))
+
+    def paintEvent(self, event) -> None:
+        painter = QtGui.QPainter(self)
+        painter.fillRect(self.rect(), QtGui.QColor("#14171D"))
+
+        if not self.grid or not self.grid[0]:
+            painter.setPen(QtGui.QColor("#8892A0"))
+            painter.drawText(self.rect(), QtCore.Qt.AlignCenter, "Open a .jar file to load levels.")
+            return
+
+        height = len(self.grid)
+        width = len(self.grid[0])
+        cs = self.cell_size
+
+        # World background (/bg01..bg08)
+        if self.show_background and not self.bg_pixmap.isNull():
+            target_w = width * cs
+            target_h = height * cs
+            crop_w = min(self.bg_pixmap.width() - 1, width * 10)
+            crop_h = min(self.bg_pixmap.height() - 1, height * 10)
+            if crop_w > 0 and crop_h > 0:
+                painter.drawPixmap(0, 0, target_w, target_h, self.bg_pixmap, 1, 1, crop_w, crop_h)
+
+        # Subtle grid lines
+        painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 32), 1))
+        for r in range(height + 1):
+            painter.drawLine(0, r * cs, width * cs, r * cs)
+        for c in range(width + 1):
+            painter.drawLine(c * cs, 0, c * cs, height * cs)
+
+        font = QtGui.QFont("Consolas", max(5, 5 + self.scale_factor))
+        font.setBold(True)
+        painter.setFont(font)
+
+        # Static layer bricks
+        if self.tileset_resolver is not None:
+            for col, row, tile_id, span_w, span_h in self.tileset_resolver.extract_bricks_from_grid(self.grid):
+                self._draw_brick_at(painter, col * cs, row * cs, tile_id, span_w, span_h)
+        else:
+            for row in range(height):
+                for col in range(width):
+                    tile_id = self.grid[row][col]
+                    if tile_id > 0:
+                        self._draw_brick_at(painter, col * cs, row * cs, tile_id, 1, 1)
+
+        # Moving group overlays
+        if self.show_moving_groups and self.moving_overlays:
+            for gx, gy, tile_id, span_w, span_h in self.moving_overlays:
+                rx = int(round(gx * cs))
+                ry = int(round(gy * cs))
+                self._draw_brick_at(painter, rx, ry, tile_id, span_w, span_h)
+                painter.setPen(QtGui.QPen(QtGui.QColor(255, 220, 120, 140), 1, QtCore.Qt.DashLine))
+                painter.drawRect(rx, ry, span_w * cs, span_h * cs)
+
+        # Power-up & Star event markers
+        pen_w = 1 if self.scale_factor == 1 else 2
+        for ev in self.events:
+            if ev.get("type") not in ("powerup", "star"):
+                continue
+            ec = int(ev.get("x", -1))
+            er = int(ev.get("y", -1))
+            if 0 <= ec < width and 0 <= er < height:
+                badge_color = QtGui.QColor("#FFD700") if ev["type"] == "star" else QtGui.QColor("#00E5FF")
+                painter.setPen(QtGui.QPen(badge_color, pen_w))
+                painter.drawRect(ec * cs + 1, er * cs + 1, cs - 2, cs - 2)
+
+        # Ghost stamp preview under cursor
+        if self.hover_cell is not None and not self._painting:
+            hc, hr = self.hover_cell
+            if self.active_tile_id > 0:
+                ox, oy = self._clamped_stamp_origin(hc, hr)
+                rx, ry = ox * cs, oy * cs
+                painter.save()
+                painter.setOpacity(0.55)
+                self._draw_brick_at(painter, rx, ry, self.active_tile_id, self.stamp_w, self.stamp_h)
+                painter.restore()
+                painter.setPen(QtGui.QPen(QtGui.QColor("#00FF99"), pen_w))
+                painter.drawRect(rx, ry, self.stamp_w * cs, self.stamp_h * cs)
+            else:
+                painter.setPen(QtGui.QPen(QtGui.QColor("#FF5252"), pen_w, QtCore.Qt.DashLine))
+                painter.drawRect(hc * cs, hr * cs, cs, cs)
+
+        # Selected cell cursor
+        if self.selected_cell is not None:
+            sc, sr = self.selected_cell
+            painter.setPen(QtGui.QPen(QtGui.QColor("#FFFFFF"), pen_w))
+            painter.drawRect(sc * cs, sr * cs, cs, cs)

@@ -9,30 +9,17 @@ import traceback
 from dataclasses import dataclass
 from typing import Any
 
-try:
-    from PySide6.QtCore import Qt
-    from PySide6.QtGui import (
-        QColor,
-        QFont,
-        QGuiApplication,
-        QImage,
-        QPainter,
-        QPen,
-        QPixmap,
-        QTransform,
-    )
-except ImportError:
-    from PySide2.QtCore import Qt
-    from PySide2.QtGui import (
-        QColor,
-        QFont,
-        QGuiApplication,
-        QImage,
-        QPainter,
-        QPen,
-        QPixmap,
-        QTransform,
-    )
+from Qt import QtCore, QtGui
+
+QColor = QtGui.QColor
+QFont = QtGui.QFont
+QGuiApplication = QtGui.QGuiApplication
+QImage = QtGui.QImage
+QPainter = QtGui.QPainter
+QPen = QtGui.QPen
+QPixmap = QtGui.QPixmap
+QTransform = QtGui.QTransform
+Qt = QtCore.Qt
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:

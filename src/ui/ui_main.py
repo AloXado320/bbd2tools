@@ -106,6 +106,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.blocks_tab = TilesetBlockEditorTab()
         self.blocks_tab.tileset_modified.connect(self._on_tileset_modified)
+        self.blocks_tab.open_sprite_requested.connect(self._on_open_sprite_requested)
         self.blocks_tab.status_message.connect(self.statusBar().showMessage)
         self.tabs.addTab(self.blocks_tab, "Blocks")
 
@@ -245,6 +246,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sprite_tab.load_archives(self.archive_tab.archive_buffers)
         if self.archive_tab.archive_combo.currentText().lstrip("/").lower() in ("si", "l"):
             self.archive_tab._populate_table(self.archive_tab.archive_combo.currentText())
+
+    def _on_open_sprite_requested(self, archive_name: str, entry_idx: int, view_mode: str, item_idx: int) -> None:
+        if self.sprite_tab.select_entry(archive_name, entry_idx, view_mode, item_idx):
+            self.tabs.setCurrentWidget(self.sprite_tab)
+            self.statusBar().showMessage(
+                f"Opened /{archive_name}[{entry_idx:02d}] ({view_mode} #{item_idx}) in Sprites."
+            )
+        else:
+            self.statusBar().showMessage(
+                f"Could not find BSprite /{archive_name}[{entry_idx:02d}] in Sprites tab."
+            )
 
     def _on_sprite_modified(self, archive_name: str, _: int, __: bytes) -> None:
         self.dirty = True

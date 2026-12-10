@@ -509,6 +509,51 @@ class SpriteEditorTab(QtWidgets.QWidget):
             self._refresh_structure_inspector()
             self._update_action_states()
 
+    def select_entry(
+        self,
+        archive_name: str,
+        entry_idx: int,
+        view_mode: str = "Frames",
+        item_idx: int = 0,
+    ) -> bool:
+        """Jump directly to a specific archive, BSprite entry, view mode, and frame/animation."""
+        target_logical = archive_name.lstrip("/").lower()
+        arch_combo_idx = -1
+        for i in range(self.archive_combo.count()):
+            if self.archive_combo.itemText(i).lstrip("/").lower() == target_logical:
+                arch_combo_idx = i
+                break
+        if arch_combo_idx < 0:
+            return False
+
+        if self.archive_combo.currentIndex() != arch_combo_idx:
+            self.archive_combo.setCurrentIndex(arch_combo_idx)
+
+        entry_combo_idx = -1
+        for i in range(self.entry_combo.count()):
+            data = self.entry_combo.itemData(i)
+            if data and int(data[0]) == entry_idx:
+                entry_combo_idx = i
+                break
+        if entry_combo_idx < 0:
+            return False
+
+        if self.entry_combo.currentIndex() != entry_combo_idx:
+            self.entry_combo.setCurrentIndex(entry_combo_idx)
+
+        desired_mode = view_mode
+        if desired_mode == "Animations" and self._sprite is not None and not self._sprite.anim_aframe_count:
+            desired_mode = "Frames"
+            item_idx = 0
+
+        mode_idx = self.view_combo.findText(desired_mode)
+        if mode_idx >= 0 and self.view_combo.currentIndex() != mode_idx:
+            self.view_combo.setCurrentIndex(mode_idx)
+
+        if 0 <= item_idx < self.item_list.count():
+            self.item_list.setCurrentRow(item_idx)
+        return True
+
     def _on_archive_changed(self, archive_name: str) -> None:
         self._flush_pending_emit()
         self._stop_anim()

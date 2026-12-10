@@ -5,9 +5,24 @@ from typing import Any
 from Qt import QtCore, QtGui, QtWidgets
 
 from src.level_codec import LevelArchiveModel
-from src.sprite_loader import SI_BRICK_TILESET_ENTRY, BSprite, BrickTilesetResolver
+from src.sprite_loader import (
+    SI_BRICK_TILESET_ENTRY,
+    SI_BUMPER_ENTRY,
+    SI_FALLING_BLOCK_ENTRY,
+    SI_SWITCH_ENTRY,
+    BSprite,
+    BrickTilesetResolver,
+)
 from src.ui.level_canvas import fallback_color_for_tile
 from src.ui.ui_rules import BEHAVIOR_NAMES
+
+
+BLOCK_FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("all", "All Blocks"),
+    ("tileset", "Tileset (/si[8])"),
+    ("hybrid", "Hybrid (/si[8] + Sprite)"),
+    ("sprite_only", "Sprite-Only (/si[XX])"),
+)
 
 
 def _event_xy(event) -> tuple[int, int]:
@@ -102,7 +117,7 @@ class BlockPalettePickerWidget(QtWidgets.QWidget):
 
 
 class BlockPixelCanvasWidget(QtWidgets.QWidget):
-    """Zoomable pixel canvas editing a block's 1x1, 2x1, 3x1, 1x3, or 3x3 patch of 10x10 /si[8] tiles."""
+    """Zoomable pixel canvas editing a block's /si[8] tile patch with optional /si[XX] sprite overlay."""
 
     pixel_painted = QtCore.Signal(int, int, bool)  # (px_x, px_y, is_erase)
     pixel_picked = QtCore.Signal(int, int)         # (px_x, px_y)
@@ -110,11 +125,15 @@ class BlockPixelCanvasWidget(QtWidgets.QWidget):
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self._image: QtGui.QImage = QtGui.QImage()
+        self._overlay_image: QtGui.QImage = QtGui.QImage()
+        self._overlay_offset: tuple[int, int] = (0, 0)
         self._patch_cols: int = 1
         self._patch_rows: int = 1
         self._zoom: int = 8
         self._show_grid: bool = True
+        self._show_overlay: bool = True
         self._editable: bool = False
+        self._has_content: bool = False
         self._painting: bool = False
         self._erase_mode: bool = False
         self._hover_px: tuple[int, int] | None = None
@@ -127,11 +146,17 @@ class BlockPixelCanvasWidget(QtWidgets.QWidget):
         patch_cols: int,
         patch_rows: int,
         editable: bool,
+        overlay_image: QtGui.QImage | None = None,
+        overlay_offset: tuple[int, int] = (0, 0),
+        has_content: bool = True,
     ) -> None:
         self._image = image
+        self._overlay_image = overlay_image if overlay_image is not None else QtGui.QImage()
+        self._overlay_offset = overlay_offset
         self._patch_cols = max(1, patch_cols)
         self._patch_rows = max(1, patch_rows)
         self._editable = editable
+        self._has_content = has_content
         self._update_bounds()
         self.update()
 
@@ -144,22 +169,42 @@ class BlockPixelCanvasWidget(QtWidgets.QWidget):
         self._show_grid = show
         self.update()
 
+    def set_show_overlay(self, show: bool) -> None:
+        self._show_overlay = show
+        self._update_bounds()
+        self.update()
+
+    def _content_bounds(self) -> tuple[int, int, int, int]:
+        patch_w = self._patch_cols * 10
+        patch_h = self._patch_rows * 10
+        min_x, min_y = 0, 0
+        max_x, max_y = patch_w, patch_h
+        if self._show_overlay and not self._overlay_image.isNull():
+            ov_x, ov_y = self._overlay_offset
+            min_x = min(min_x, ov_x)
+            min_y = min(min_y, ov_y)
+            max_x = max(max_x, ov_x + self._overlay_image.width())
+            max_y = max(max_y, ov_y + self._overlay_image.height())
+        return min_x, min_y, max_x, max_y
+
     def _update_bounds(self) -> None:
-        if self._image.isNull():
+        if not self._has_content:
             self.setMinimumSize(220, 200)
             self.resize(220, 200)
             return
-        w = max(220, self._image.width() * self._zoom + 32)
-        h = max(200, self._image.height() * self._zoom + 32)
+        min_x, min_y, max_x, max_y = self._content_bounds()
+        w = max(220, (max_x - min_x) * self._zoom + 32)
+        h = max(200, (max_y - min_y) * self._zoom + 32)
         self.setMinimumSize(w, h)
         self.resize(w, h)
 
     def _image_origin(self) -> tuple[int, int]:
-        if self._image.isNull():
-            return 0, 0
-        dw = self._image.width() * self._zoom
-        dh = self._image.height() * self._zoom
-        return (self.width() - dw) // 2, (self.height() - dh) // 2
+        min_x, min_y, max_x, max_y = self._content_bounds()
+        total_w = (max_x - min_x) * self._zoom
+        total_h = (max_y - min_y) * self._zoom
+        box_left = (self.width() - total_w) // 2
+        box_top = (self.height() - total_h) // 2
+        return box_left - (min_x * self._zoom), box_top - (min_y * self._zoom)
 
     def _pixel_at(self, mx: int, my: int) -> tuple[int, int] | None:
         if self._image.isNull():
@@ -215,23 +260,26 @@ class BlockPixelCanvasWidget(QtWidgets.QWidget):
             for x in range(0, self.width(), tile):
                 painter.fillRect(x, y, tile, tile, c1 if ((x // tile + y // tile) % 2 == 0) else c2)
 
-        if self._image.isNull():
+        if not self._has_content:
             painter.setPen(QtGui.QColor("#9AA4B2"))
             painter.drawText(self.rect(), QtCore.Qt.AlignCenter, "Select a block to edit its tileset graphics")
             return
 
         ox, oy = self._image_origin()
         z = self._zoom
-        dw = self._image.width() * z
-        dh = self._image.height() * z
+        patch_w = self._patch_cols * 10
+        patch_h = self._patch_rows * 10
+        dw = patch_w * z
+        dh = patch_h * z
 
-        painter.drawPixmap(ox, oy, dw, dh, QtGui.QPixmap.fromImage(self._image))
+        if not self._image.isNull():
+            painter.drawPixmap(ox, oy, self._image.width() * z, self._image.height() * z, QtGui.QPixmap.fromImage(self._image))
 
         if self._show_grid and z >= 4:
             painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 32), 1))
-            for x in range(self._image.width() + 1):
+            for x in range(patch_w + 1):
                 painter.drawLine(ox + x * z, oy, ox + x * z, oy + dh)
-            for y in range(self._image.height() + 1):
+            for y in range(patch_h + 1):
                 painter.drawLine(ox, oy + y * z, ox + dw, oy + y * z)
 
         # Highlight 10x10 tile boundaries inside multi-tile patches
@@ -245,6 +293,21 @@ class BlockPixelCanvasWidget(QtWidgets.QWidget):
 
         painter.setPen(QtGui.QPen(QtGui.QColor("#6E7B91"), 1))
         painter.drawRect(ox, oy, dw, dh)
+
+        # Non-editable external /si[XX] sprite overlay guide
+        if self._show_overlay and not self._overlay_image.isNull():
+            ov_x, ov_y = self._overlay_offset
+            painter.save()
+            if self._editable:
+                painter.setOpacity(0.85)
+            painter.drawPixmap(
+                ox + ov_x * z,
+                oy + ov_y * z,
+                self._overlay_image.width() * z,
+                self._overlay_image.height() * z,
+                QtGui.QPixmap.fromImage(self._overlay_image),
+            )
+            painter.restore()
 
         if self._editable and self._hover_px is not None:
             hx, hy = self._hover_px
@@ -274,7 +337,6 @@ class NewBlockDialog(QtWidgets.QDialog):
         self.setMinimumWidth(360)
         self._existing_pairs = existing_pairs
 
-        # Find first unused (mat, var) with var in 1..13
         default_mat, default_var = 0, 1
         found = False
         for m in range(16):
@@ -357,9 +419,10 @@ class NewBlockDialog(QtWidgets.QDialog):
 
 
 class TilesetBlockEditorTab(QtWidgets.QWidget):
-    """Visual Tileset & Block Editor: edit /si[8] brick pixels, import/export PNG, tweak rules, and add new blocks."""
+    """Visual Tileset & Block Editor with type filtering, /si[XX] overlay preview, and Sprites jump."""
 
-    tileset_modified = QtCore.Signal()  # Triggers resolver rebuild + Levels/Sub-Grids/Rules/Sprites/Archives sync
+    tileset_modified = QtCore.Signal()
+    open_sprite_requested = QtCore.Signal(str, int, str, int)  # (archive, entry_idx, view_mode, item_idx)
     status_message = QtCore.Signal(str)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
@@ -370,7 +433,8 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         self._si_sprite: BSprite | None = None
         self._selected_tile_id: int = -1
         self._active_color_idx: int = 1
-        self._patch_tiles: list[list[int]] = []  # patch_rows x patch_cols of 1-based tile_ids in /l[67]
+        self._patch_tiles: list[list[int]] = []
+        self._current_ext_target: tuple[int, str, int] | None = None  # (si_entry, view_mode, item_idx)
         self._pending_sync: bool = False
 
         self._sync_timer = QtCore.QTimer(self)
@@ -411,6 +475,12 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         self.chk_grid.toggled.connect(lambda c: self.pixel_canvas.set_show_grid(c))
         bar.addWidget(self.chk_grid)
 
+        self.chk_overlay = QtWidgets.QCheckBox("Overlay")
+        self.chk_overlay.setChecked(True)
+        self.chk_overlay.setToolTip("Show external /si[XX] sprite overlay on top of the pixel grid")
+        self.chk_overlay.toggled.connect(lambda c: self.pixel_canvas.set_show_overlay(c))
+        bar.addWidget(self.chk_overlay)
+
         bar.addStretch(1)
 
         self.btn_import_png = QtWidgets.QPushButton("Import PNG...")
@@ -428,14 +498,22 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         # 3-pane splitter (compact for 800x600)
         splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
 
-        # Left: Block list
+        # Left: Filter combo + Block list
         left_box = QtWidgets.QGroupBox("Blocks (/l[1] + /l[67])")
         left_layout = QtWidgets.QVBoxLayout(left_box)
         left_layout.setContentsMargins(4, 6, 4, 4)
+        left_layout.setSpacing(4)
+
+        self.filter_combo = QtWidgets.QComboBox()
+        for key, label in BLOCK_FILTER_OPTIONS:
+            self.filter_combo.addItem(label, key)
+        self.filter_combo.currentIndexChanged.connect(self._on_filter_changed)
+        left_layout.addWidget(self.filter_combo)
+
         self.block_list = QtWidgets.QListWidget()
         self.block_list.setIconSize(QtCore.QSize(32, 20))
         self.block_list.currentItemChanged.connect(self._on_block_selected)
-        left_layout.addWidget(self.block_list)
+        left_layout.addWidget(self.block_list, 1)
         splitter.addWidget(left_box)
 
         # Center: Pixel editor canvas
@@ -448,7 +526,7 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         scroll.setWidget(self.pixel_canvas)
         splitter.addWidget(scroll)
 
-        # Right: Brush palette + quick Rule (tag 2) editor
+        # Right: Brush palette + Rule (tag 2) editor + Direct Sprites jump button
         right_widget = QtWidgets.QWidget()
         right_widget.setMinimumWidth(215)
         rl = QtWidgets.QVBoxLayout(right_widget)
@@ -505,10 +583,15 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         self.spin_overlay.valueChanged.connect(self._on_rule_field_changed)
         rf.addRow("Ov /si (+20):", self.spin_overlay)
 
+        self.btn_edit_sprite = QtWidgets.QPushButton("Edit Sprite in Sprites ->")
+        self.btn_edit_sprite.setEnabled(False)
+        self.btn_edit_sprite.clicked.connect(self._on_jump_to_sprite)
+        rf.addRow(self.btn_edit_sprite)
+
         rl.addWidget(rule_box)
         splitter.addWidget(right_widget)
 
-        splitter.setSizes([195, 360, 225])
+        splitter.setSizes([205, 350, 225])
         layout.addWidget(splitter, 1)
 
     def hideEvent(self, event) -> None:
@@ -554,6 +637,9 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
     def _current_palette_idx(self) -> int:
         return int(self.palette_combo.currentData()) if self.palette_combo.count() > 0 else 0
 
+    def _current_filter_mode(self) -> str:
+        return str(self.filter_combo.currentData()) if self.filter_combo.count() > 0 else "all"
+
     def _hp_tiers_list(self) -> list[tuple[int, int]]:
         tiers: list[tuple[int, int]] = []
         if self._level_model is None:
@@ -591,6 +677,124 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         argb = pal[self._active_color_idx] if self._active_color_idx < len(pal) else 0
         self.lbl_brush.setText(f"Brush: #{self._active_color_idx} (#{argb:08X})")
 
+    # -------------------------------------------------------------------------
+    # Block Classification & External /si[XX] Overlay Resolution
+    # -------------------------------------------------------------------------
+    def _resolve_external_sprite_target(self, tile_id: int) -> tuple[int, str, int] | None:
+        """Return (si_entry_idx, sprite_tab_view_mode, item_idx) if block draws an external /si sprite."""
+        if self._resolver is None:
+            return None
+        bdef = self._resolver.get_brick_def(tile_id)
+        if not bdef:
+            return None
+
+        brick_t = bdef[3] if len(bdef) > 3 else -1
+        behavior = bdef[5] if len(bdef) > 5 else -1
+        overlay_offset = bdef[8] if len(bdef) > 8 else -1
+        overlay_anim = bdef[9] if len(bdef) > 9 else 0
+
+        if brick_t == 13:
+            return (SI_BUMPER_ENTRY, "Frames", 0)
+        if brick_t == 12:
+            return (SI_FALLING_BLOCK_ENTRY, "Animations", 1)
+        if overlay_offset >= 0:
+            si_idx = 20 + overlay_offset
+            anim_id = 0 if behavior in (12, 13, 14, 20) else overlay_anim
+            return (si_idx, "Animations", anim_id)
+        if behavior == 19:
+            return (SI_SWITCH_ENTRY, "Frames", 0)
+        return None
+
+    def _patch_has_base_graphics(self, tile_id: int, patch_tiles: list[list[int]]) -> bool:
+        """Return True if this block actually renders visible /si[8] pixels."""
+        if self._resolver is None or self._si_sprite is None or not patch_tiles:
+            return False
+        bdef = self._resolver.get_brick_def(tile_id)
+        brick_t = bdef[3] if bdef and len(bdef) > 3 else -1
+        if brick_t in (12, 13):
+            return False
+
+        for row in patch_tiles:
+            for tid in row:
+                if tid > 0 and (tid - 1) < len(self._si_sprite.frame_fmod_count):
+                    if self._si_sprite.frame_fmod_count[tid - 1] > 0:
+                        return True
+        return False
+
+    def _classify_block(self, tile_id: int) -> tuple[str, tuple[int, str, int] | None]:
+        """Classify block as 'tileset', 'hybrid', or 'sprite_only' along with its external /si target."""
+        ext_target = self._resolve_external_sprite_target(tile_id)
+        patch_tiles = self._compute_patch_tiles(tile_id)
+        has_base = self._patch_has_base_graphics(tile_id, patch_tiles)
+
+        if ext_target is None:
+            return "tileset", None
+        if has_base:
+            return "hybrid", ext_target
+        return "sprite_only", ext_target
+
+    def _compose_overlay_qimage(
+        self,
+        tile_id: int,
+        pw: int,
+        ph: int,
+    ) -> tuple[QtGui.QImage, tuple[int, int]]:
+        """Render only the external /si[XX] overlay parts aligned relative to the block's top-left cell."""
+        if self._resolver is None:
+            return QtGui.QImage(), (0, 0)
+        bdef = self._resolver.get_brick_def(tile_id)
+        if not bdef:
+            return QtGui.QImage(), (0, 0)
+
+        brick_t = bdef[3] if len(bdef) > 3 else -1
+        behavior = bdef[5] if len(bdef) > 5 else -1
+        overlay_offset = bdef[8] if len(bdef) > 8 else -1
+        overlay_anim = bdef[9] if len(bdef) > 9 else 0
+
+        parts: list[tuple[QtGui.QImage, int, int]] = []
+
+        if brick_t == 13:
+            sp = self._resolver.get_si_sprite(SI_BUMPER_ENTRY)
+            if sp is not None:
+                parts.extend(sp.collect_frame_render_parts(0, (pw * 5) - 10, (ph * 5) - 10, 0))
+        elif brick_t == 12:
+            sp = self._resolver.get_si_sprite(SI_FALLING_BLOCK_ENTRY)
+            if sp is not None:
+                parts.extend(sp.collect_anim_render_parts(1, 0, 0, 0, 0))
+        else:
+            if behavior == 19:
+                sw_sp = self._resolver.get_si_sprite(SI_SWITCH_ENTRY)
+                if sw_sp is not None:
+                    for k in range(pw):
+                        f_id = 0 if k == 0 else (2 if k == pw - 1 else 1)
+                        parts.extend(sw_sp.collect_frame_render_parts(f_id, k * 10, 0, 0))
+            if overlay_offset >= 0:
+                ov_sp = self._resolver.get_si_sprite(20 + overlay_offset)
+                if ov_sp is not None:
+                    is_centered = behavior in (12, 13, 14, 20)
+                    anim_id = 0 if is_centered else overlay_anim
+                    ox = (pw * 5) if is_centered else 0
+                    oy = (ph * 5) if is_centered else 0
+                    parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, 0))
+
+        if not parts:
+            return QtGui.QImage(), (0, 0)
+
+        min_x = min(x for _, x, _ in parts)
+        min_y = min(y for _, _, y in parts)
+        max_x = max(x + img.width() for img, x, _ in parts)
+        max_y = max(y + img.height() for img, _, y in parts)
+        if max_x <= min_x or max_y <= min_y:
+            return QtGui.QImage(), (0, 0)
+
+        canvas = QtGui.QImage(max_x - min_x, max_y - min_y, QtGui.QImage.Format_ARGB32)
+        canvas.fill(0x00000000)
+        p = QtGui.QPainter(canvas)
+        for img, x, y in parts:
+            p.drawImage(x - min_x, y - min_y, img)
+        p.end()
+        return canvas, (min_x, min_y)
+
     def _populate_block_list(self, select_tile_id: int = -1) -> None:
         self.block_list.blockSignals(True)
         self.block_list.clear()
@@ -598,23 +802,37 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         if self._level_model is None or self._resolver is None:
             self.block_list.blockSignals(False)
             self._selected_tile_id = -1
-            self.pixel_canvas.set_patch_view(QtGui.QImage(), 1, 1, False)
+            self._current_ext_target = None
+            self.pixel_canvas.set_patch_view(QtGui.QImage(), 1, 1, False, has_content=False)
             self._set_rule_controls_enabled(False)
+            self.btn_edit_sprite.setEnabled(False)
             return
 
         attrs_map = {int(a["tile_id"]): a for a in self._level_model.brick_attributes}
         pal_idx = self._current_palette_idx()
+        filter_mode = self._current_filter_mode()
         brick_ids = self._resolver.get_canonical_palette_bricks()
 
         selected_item: QtWidgets.QListWidgetItem | None = None
         for tid in brick_ids:
+            kind, ext_target = self._classify_block(tid)
+            if filter_mode != "all" and kind != filter_mode:
+                continue
+
             info = attrs_map[tid]
             mat, var = info["material_type"], info["shape_variant"]
             _, _, def_w, _, _, def_h = self._resolver.get_stamp_constraints(tid)
             size_lbl = self._resolver.get_size_mode_label(tid)
             pm = self._resolver.get_brick_pixmap(tid, def_w, def_h, pal_idx)
 
-            item = QtWidgets.QListWidgetItem(f"[{tid:03d}] M:{mat} V:{var} ({size_lbl})")
+            if kind == "hybrid" and ext_target is not None:
+                badge = f" +si{ext_target[0]:02d}"
+            elif kind == "sprite_only" and ext_target is not None:
+                badge = f" [si{ext_target[0]:02d}]"
+            else:
+                badge = ""
+
+            item = QtWidgets.QListWidgetItem(f"[{tid:03d}] M:{mat} V:{var} ({size_lbl}){badge}")
             item.setData(QtCore.Qt.UserRole, tid)
             if not pm.isNull():
                 item.setIcon(QtGui.QIcon(pm.scaled(32, 20, QtCore.Qt.KeepAspectRatio, QtCore.Qt.FastTransformation)))
@@ -650,7 +868,6 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             w.setEnabled(enabled)
 
     def _compute_patch_tiles(self, tile_id: int) -> list[list[int]]:
-        """Return the patch_rows x patch_cols matrix of 1-based tile IDs from /l[67] for this block."""
         if self._resolver is None or not self._resolver.tileset_grid:
             return []
         attr = self._resolver.attrs_by_id.get(tile_id)
@@ -707,6 +924,9 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         p.end()
         return canvas
 
+    def _on_filter_changed(self, _: int) -> None:
+        self._populate_block_list(select_tile_id=self._selected_tile_id)
+
     def _on_block_selected(
         self,
         current: QtWidgets.QListWidgetItem | None,
@@ -716,8 +936,11 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         if current is None or self._resolver is None or self._si_sprite is None:
             self._selected_tile_id = -1
             self._patch_tiles = []
-            self.pixel_canvas.set_patch_view(QtGui.QImage(), 1, 1, False)
+            self._current_ext_target = None
+            self.pixel_canvas.set_patch_view(QtGui.QImage(), 1, 1, False, has_content=False)
             self._set_rule_controls_enabled(False)
+            self.btn_edit_sprite.setEnabled(False)
+            self.btn_edit_sprite.setText("Edit Sprite in Sprites ->")
             self.btn_import_png.setEnabled(False)
             self.btn_export_png.setEnabled(False)
             return
@@ -732,31 +955,75 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         rec = self._find_tag2_record(mat, var)
         self._load_rule_form(rec)
 
+        kind, ext_target = self._classify_block(tid)
+        self._current_ext_target = ext_target
         self._patch_tiles = self._compute_patch_tiles(tid)
         is_indexed = (self._si_sprite.flags & 0x1000000) != 0
-        bdef = self._resolver.get_brick_def(tid)
-        brick_t = bdef[3] if bdef and len(bdef) > 3 else -1
 
-        if self._patch_tiles and brick_t not in (12, 13):
-            img = self._compose_patch_qimage()
+        if ext_target is not None:
+            si_idx, view_mode, item_idx = ext_target
+            self.btn_edit_sprite.setEnabled(True)
+            self.btn_edit_sprite.setText(f"Edit /si[{si_idx:02d}] in Sprites ->")
+            self.btn_edit_sprite.setToolTip(f"Jump to /si[{si_idx:02d}] ({view_mode} #{item_idx}) in Sprites tab")
+        else:
+            self.btn_edit_sprite.setEnabled(False)
+            self.btn_edit_sprite.setText("No External /si Sprite")
+            self.btn_edit_sprite.setToolTip("")
+
+        if self._patch_tiles:
             ph, pw = len(self._patch_tiles), len(self._patch_tiles[0])
-            self.pixel_canvas.set_patch_view(img, pw, ph, editable=is_indexed)
+        else:
+            _, _, pw, _, _, ph = self._resolver.get_stamp_constraints(tid)
+
+        ov_img, ov_off = self._compose_overlay_qimage(tid, pw, ph)
+
+        if kind in ("tileset", "hybrid") and self._patch_tiles:
+            base_img = self._compose_patch_qimage()
+            self.pixel_canvas.set_patch_view(
+                base_img,
+                pw,
+                ph,
+                editable=is_indexed,
+                overlay_image=ov_img,
+                overlay_offset=ov_off,
+                has_content=True,
+            )
             self.btn_import_png.setEnabled(is_indexed)
             self.btn_export_png.setEnabled(True)
-            flat_ids = [t for row in self._patch_tiles for t in row if t > 0]
-            self.lbl_patch_info.setText(
-                f"Block #{tid:03d} (M:{mat} V:{var}) - {pw}x{ph} tiles ({pw * 10}x{ph * 10} px) | /si[8] frames: {[t - 1 for t in flat_ids]}"
-            )
+            flat_ids = [t - 1 for row in self._patch_tiles for t in row if t > 0]
+            if kind == "hybrid" and ext_target is not None:
+                self.lbl_patch_info.setText(
+                    f"Block #{tid:03d} [HYBRID] ({pw}x{ph}) | Base /si[8]: {flat_ids} + Overlay /si[{ext_target[0]:02d}]"
+                )
+            else:
+                self.lbl_patch_info.setText(
+                    f"Block #{tid:03d} [TILESET] ({pw}x{ph}, {pw * 10}x{ph * 10} px) | /si[8] frames: {flat_ids}"
+                )
         else:
-            # Special /si-only blocks (t==12 falling block, t==13 rolling bumper, etc.)
-            pm = self._resolver.get_brick_pixmap(tid, 1, 1, self._current_palette_idx())
-            self.pixel_canvas.set_patch_view(pm.toImage() if not pm.isNull() else QtGui.QImage(), 1, 1, editable=False)
-            self.btn_import_png.setEnabled(False)
-            self.btn_export_png.setEnabled(not pm.isNull())
-            extra_si = "/si[6]" if brick_t == 13 else ("/si[12]" if brick_t == 12 else "Sprites tab")
-            self.lbl_patch_info.setText(
-                f"Block #{tid:03d} (M:{mat} V:{var}) uses special sprite ({extra_si}) - edit pixels in Sprites tab."
+            # Sprite-only block: show exact /si[XX] sprite over the tile grid without accidental pixel edits
+            empty_base = QtGui.QImage(pw * 10, ph * 10, QtGui.QImage.Format_ARGB32)
+            empty_base.fill(0x00000000)
+            self.pixel_canvas.set_patch_view(
+                empty_base,
+                pw,
+                ph,
+                editable=False,
+                overlay_image=ov_img,
+                overlay_offset=ov_off,
+                has_content=True,
             )
+            self.btn_import_png.setEnabled(False)
+            self.btn_export_png.setEnabled(not ov_img.isNull())
+            si_label = f"/si[{ext_target[0]:02d}]" if ext_target is not None else "Sprites tab"
+            self.lbl_patch_info.setText(
+                f"Block #{tid:03d} [SPRITE-ONLY] ({pw}x{ph}) | Drawn by {si_label} - use 'Edit {si_label} in Sprites ->'."
+            )
+
+    def _on_jump_to_sprite(self) -> None:
+        if self._current_ext_target is None:
+            return
+        si_idx, view_mode, item_idx = self._current_ext_target
+        self.open_sprite_requested.emit("si", si_idx, view_mode, item_idx)
 
     def _load_rule_form(self, rec: dict[str, Any] | None) -> None:
         if rec is None:
@@ -843,8 +1110,18 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         if not self._si_sprite.set_module_pixel_index(mod_id, lx, ly, color_idx):
             return
 
-        img = self._compose_patch_qimage()
-        self.pixel_canvas.set_patch_view(img, len(self._patch_tiles[0]), len(self._patch_tiles), editable=True)
+        ph, pw = len(self._patch_tiles), len(self._patch_tiles[0])
+        base_img = self._compose_patch_qimage()
+        ov_img, ov_off = self._compose_overlay_qimage(self._selected_tile_id, pw, ph)
+        self.pixel_canvas.set_patch_view(
+            base_img,
+            pw,
+            ph,
+            editable=True,
+            overlay_image=ov_img,
+            overlay_offset=ov_off,
+            has_content=True,
+        )
         self._schedule_si_sync()
 
     def _on_pixel_picked(self, px: int, py: int) -> None:
@@ -916,7 +1193,11 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
     def action_export_block_png(self) -> None:
         if self._selected_tile_id <= 0:
             return
-        img = self._compose_patch_qimage() if self._patch_tiles else self.pixel_canvas._image
+        kind, _ = self._classify_block(self._selected_tile_id)
+        if kind in ("tileset", "hybrid") and self._patch_tiles:
+            img = self._compose_patch_qimage()
+        else:
+            img = self.pixel_canvas._overlay_image
         if img.isNull():
             return
         default_name = f"block_{self._selected_tile_id:03d}_pal{self._current_palette_idx()}.png"
@@ -986,7 +1267,6 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         used = self._collect_used_tile_ids()
         allocated: list[int] = []
 
-        # 1. Reuse empty unused frames already inside /si[8] (tile_id 1..254)
         max_existing = min(254, len(self._si_sprite.frame_fmod_count))
         for tid in range(1, max_existing + 1):
             if tid not in used and self._si_sprite.frame_fmod_count[tid - 1] == 0:
@@ -994,7 +1274,6 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
                 if len(allocated) == count:
                     return allocated
 
-        # 2. Append new frames up to tile_id 254 if needed
         next_tid = len(self._si_sprite.frame_fmod_count) + 1
         while len(allocated) < count and next_tid <= 254:
             if next_tid not in used:
@@ -1045,14 +1324,12 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "Cannot Allocate Block", str(exc))
             return
 
-        # Pad brick_attributes (/l[0]) up to the highest allocated tile_id
         attrs = self._level_model.brick_attributes
         max_tid = max(tile_ids)
         while len(attrs) < max_tid:
             new_id = len(attrs) + 1
             attrs.append({"tile_id": new_id, "raw_byte": 0, "material_type": 0, "shape_variant": 0})
 
-        # Append patch rows to tileset_map (/l[67])
         ts_map = self._level_model.tileset_map
         ts_grid = ts_map["grid"]
         ts_w = max(int(ts_map["width"]), pw)
@@ -1075,7 +1352,6 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
                 tid = tile_ids[idx_cursor]
                 idx_cursor += 1
 
-                # Assign exact role variants (anchor, Var:14 horizontal cap, Var:15 vertical cap, Var:0 fill)
                 if dx == 0 and dy == 0:
                     cell_var = var
                 elif dy == 0 and dx == pw - 1 and cfg["rule_w"] == 0:
@@ -1094,7 +1370,6 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
                 }
                 ts_grid[start_row + dy][dx] = tid
 
-                # Create a clean bordered 10x10 starter graphic in /si[8]
                 mod_id = self._si_sprite.add_blank_module(10, 10, fill_index=fill_c)
                 for p_i in range(10):
                     if dy == 0:
@@ -1107,7 +1382,6 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
                         self._si_sprite.set_module_pixel_index(mod_id, 9, p_i, border_c)
                 self._si_sprite.add_frame_entry(tid - 1, target=mod_id, ox=0, oy=0, transform=0, is_subframe=False)
 
-        # Register new tag 2 brick rule in /l[1]
         new_vals = [0] * tag2_len
         new_vals[0] = max_tag2_id + 1
         new_vals[1] = mat

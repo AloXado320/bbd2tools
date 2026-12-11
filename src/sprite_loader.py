@@ -42,10 +42,10 @@ VALID_DATA_FORMATS = (25840, 10225, 22258, 5632, 1024, 512, 22018)
 # Known (sprite_entry -> alpha_entry) pairs across s40v3a, s8000, vivaz & n6260s builds
 KNOWN_ALPHA_PAIRS: dict[str, dict[int, int]] = {
     "df": {0: 1, 2: 3, 4: 5},
-    "d1": {1: 2, 3: 4, 7: 8, 9: 10, 11: 12},
+    "d1": {1: 2, 3: 4, 7: 8, 9: 10, 10: 11, 11: 12},
     "si": {
         2: 3, 4: 5,
-        16: 17, 18: 19,
+        16: 17, 18: 19, 19: 20,
         27: 28, 29: 30, 30: 31,
         36: 37, 37: 38,
         42: 43, 43: 44, 44: 45, 45: 46,
@@ -1776,25 +1776,41 @@ class BrickTilesetResolver:
         return 19
 
     def _detect_si_overlay_layout(self) -> tuple[int, int]:
-        """Auto-detect /si overlay base & switch index: (20, 29) standard vs (18, 27) in n6260s."""
+        """Auto-detect /si overlay base & switch index across single-/si builds:
+        - (20, 29): standard (s40v3a, s8000, vivaz, n82)
+        - (21, 30): 7px single-/si builds (k750i, u8360; shifted +1)
+        - (18, 27): 13px builds (n6260s; shifted -2)
+        """
         if self._si1_entries is not None:
             return (20, SI_SWITCH_ENTRY)
 
+        if self.tile_px == 13:
+            candidates = ((18, 27), (20, 29), (21, 30))
+        elif self.tile_px == 7:
+            candidates = ((21, 30), (20, 29), (18, 27))
+        else:
+            candidates = ((20, 29), (21, 30), (18, 27))
+
         ov_offsets = sorted({vals[8] for vals in self.brick_defs.values() if len(vals) > 8 and vals[8] >= 0})
         if not ov_offsets:
-            return (18, 27) if self.tile_px == 13 else (20, SI_SWITCH_ENTRY)
+            return candidates[0]
 
         def _is_bsprite_slot(idx: int) -> bool:
             return 0 <= idx < len(self._si_entries) and bool(self._si_entries[idx]) and is_valid_bsprite(self._si_entries[idx])
 
         def _score(base: int, sw: int) -> int:
-            return sum(1 for ov in ov_offsets if _is_bsprite_slot(base + ov)) + (1 if _is_bsprite_slot(sw) else 0)
+            hits = sum(1 for ov in ov_offsets if _is_bsprite_slot(base + ov)) + (1 if _is_bsprite_slot(sw) else 0)
+            empty_base = 1 if (0 not in ov_offsets and 0 <= base < len(self._si_entries) and not _is_bsprite_slot(base)) else 0
+            return hits * 2 + empty_base
 
-        std_score = _score(20, SI_SWITCH_ENTRY)
-        n6260_score = _score(18, 27)
-        if n6260_score > std_score or (n6260_score == std_score and self.tile_px == 13):
-            return (18, 27)
-        return (20, SI_SWITCH_ENTRY)
+        best = candidates[0]
+        best_score = _score(*best)
+        for cand in candidates[1:]:
+            sc = _score(*cand)
+            if sc > best_score:
+                best = cand
+                best_score = sc
+        return best
 
     def resolve_overlay_source(self, overlay_offset: int) -> tuple[str, int]:
         return self.resolve_si_source(self.si_overlay_base + overlay_offset)

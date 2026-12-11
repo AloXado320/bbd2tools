@@ -49,6 +49,7 @@ KNOWN_ALPHA_PAIRS: dict[str, dict[int, int]] = {
         42: 43, 43: 44, 44: 45, 45: 46,
         49: 50, 50: 51,
     },
+    "si1": {0: 1, 12: 13, 25: 26},
     "sm": {3: 4, 11: 12, 12: 13, 43: 44},
     "smap1": {0: 1, 3: 4},
     "sb": {2: 3, 8: 9},
@@ -1703,15 +1704,33 @@ class BrickTilesetResolver:
             elif tag == 6 and len(vals) >= 5:
                 self.world_configs.append(vals)
 
-        self._si1_base_offset: int = 19
-        if si1_entries is not None:
-            si1_0_valid = len(si1_entries) > 0 and bool(si1_entries[0]) and is_valid_bsprite(si1_entries[0])
-            if si1_0_valid and (len(si1_entries) <= 22 or self.tile_px >= 10):
-                self._si1_base_offset = 20
+        self._si1_base_offset: int = self._detect_si1_base_offset()
         self.si_overlay_base, self.si_switch_entry = self._detect_si_overlay_layout()
         self._patch_lookup: dict[int, tuple[int, int]] = {}
         self._build_patch_lookup()
         self._render_cache: dict[tuple[int, int, int, int], BrickSpriteRender] = {}
+
+    def _detect_si1_base_offset(self) -> int:
+        """Auto-detect logical-to-/si1 index offset across split builds:
+        - sghe900: /si1[0]+alpha[1] (doors), overlays start at /si1[2] -> offset 18
+        - n80:     /si1[0] (doors, no alpha), overlays start at /si1[1] -> offset 19
+        - razrv8:  no doors in /si1, overlays start at /si1[0] -> offset 20
+        """
+        si1 = self._si1_entries
+        if not si1:
+            return 19
+
+        if len(si1) > 1 and si1[1] and not is_valid_bsprite(si1[1]):
+            return 18
+        if len(si1) >= 26 and (
+            (len(si1) > 13 and si1[13] and not is_valid_bsprite(si1[13]))
+            or (len(si1) > 26 and si1[26] and not is_valid_bsprite(si1[26]))
+        ):
+            return 18
+
+        if len(si1) <= 22 and bool(si1[0]) and is_valid_bsprite(si1[0]):
+            return 20
+        return 19
 
     def _detect_si_overlay_layout(self) -> tuple[int, int]:
         """Auto-detect /si overlay base & switch index: (20, 29) standard vs (18, 27) in n6260s."""

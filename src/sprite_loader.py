@@ -244,6 +244,7 @@ class BSprite:
         self.png_trns_8: bytes = b""
         self.png_idat_iend: bytes = b""
         self.png_trns_lens: list[int] = []
+        self.png_embedded_full: bool = False
         self.png_atlases: list[QImage] = []
         self.trailing_bytes: bytes = b""
 
@@ -301,6 +302,7 @@ class BSprite:
         self.png_trns_8 = b""
         self.png_idat_iend = b""
         self.png_trns_lens = []
+        self.png_embedded_full = False
         self.png_atlases = []
         self.trailing_bytes = b""
 
@@ -512,61 +514,117 @@ class BSprite:
                 pos += chunk_len
 
         elif (self.flags & 0x20000000) != 0:
-            if pos + 53 > n:
-                raise ValueError("Truncated PNG atlas header.")
-            self.num_palettes = buf[pos]
-            pos += 1
-            self.colors_per_palette = buf[pos]
-            pos += 1
-            if self.colors_per_palette == 0:
-                self.colors_per_palette = 256
-            if self.num_palettes <= 0:
-                raise ValueError("PNG atlas palette count is 0.")
-            idat_iend_len, pos = _read_u16(buf, pos)
-            if pos + 49 + idat_iend_len > n:
-                raise ValueError("Truncated PNG atlas IDAT/IEND block.")
-
-            self.png_header_41 = buf[pos : pos + 41]
-            pos += 41
-            self.png_trns_8 = buf[pos : pos + 8]
-            pos += 8
-            self.png_idat_iend = buf[pos : pos + idat_iend_len]
-            pos += idat_iend_len
-
-            if not self.png_header_41.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise ValueError("Invalid PNG atlas signature.")
-
-            plte_data_len = self.colors_per_palette * 3 + 4
-            for _ in range(self.num_palettes):
-                if pos + 1 > n:
-                    raise ValueError("Truncated PNG atlas tRNS length.")
-                trns_len = buf[pos]
+            if pos + 10 <= n and buf[pos + 2 : pos + 10] == b"\x89PNG\r\n\x1a\n":
+                # Full embedded PNG template + fixed palette table (e.g. SGH-B3000)
+                self.png_embedded_full = True
+                png_len, pos = _read_u16(buf, pos)
+                if pos + png_len + 2 > n:
+                    raise ValueError("Truncated embedded PNG atlas block.")
+                png_template = buf[pos : pos + png_len]
+                pos += png_len
+                self.num_palettes = buf[pos]
                 pos += 1
-                self.png_trns_lens.append(trns_len)
-                pal_block_len = plte_data_len + trns_len + 4
-                if pos + pal_block_len > n:
-                    raise ValueError("Truncated PNG atlas palette block.")
-                pal_block = buf[pos : pos + pal_block_len]
-                pos += pal_block_len
+                self.colors_per_palette = buf[pos]
+                pos += 1
+                if self.colors_per_palette == 0:
+                    self.colors_per_palette = 256
+                if self.num_palettes <= 0:
+                    raise ValueError("PNG atlas palette count is 0.")
 
-                plte_part = pal_block[:plte_data_len]
-                plte_rgb = plte_part[: self.colors_per_palette * 3]
-                trns_raw = pal_block[plte_data_len : plte_data_len + trns_len]
-                trns_crc = pal_block[plte_data_len + trns_len : pal_block_len]
-                padded_trns = trns_raw + (b"\xff" * max(0, self.colors_per_palette - trns_len))
+                plte_data_len = self.colors_per_palette * 3 + 4
+                trns_data_len = self.colors_per_palette + 4
+                pal_block_len = plte_data_len + trns_data_len
+                if png_len < 41 + plte_data_len + 8 + trns_data_len:
+                    raise ValueError("Embedded PNG atlas template smaller than PLTE/tRNS offsets.")
+                if pos + self.num_palettes * pal_block_len > n:
+                    raise ValueError("Truncated embedded PNG atlas palette table.")
 
-                pal: list[int] = []
-                for c_i in range(self.colors_per_palette):
-                    r = plte_rgb[c_i * 3]
-                    g = plte_rgb[c_i * 3 + 1]
-                    b = plte_rgb[c_i * 3 + 2]
-                    a = padded_trns[c_i]
-                    pal.append((a << 24) | (r << 16) | (g << 8) | b)
-                self.palettes.append(pal)
+                self.png_header_41 = png_template[:41]
+                trns_hdr_off = 41 + plte_data_len
+                self.png_trns_8 = png_template[trns_hdr_off : trns_hdr_off + 8]
+                idat_off = trns_hdr_off + 8 + trns_data_len
+                self.png_idat_iend = png_template[idat_off:]
 
-                png_bytes = self.png_header_41 + plte_part + self.png_trns_8 + padded_trns + trns_crc + self.png_idat_iend
-                atlas = QImage.fromData(png_bytes, "PNG")
-                self.png_atlases.append(atlas.convertToFormat(QImage.Format_ARGB32))
+                for _ in range(self.num_palettes):
+                    pal_block = buf[pos : pos + pal_block_len]
+                    pos += pal_block_len
+                    plte_part = pal_block[:plte_data_len]
+                    plte_rgb = plte_part[: self.colors_per_palette * 3]
+                    trns_part = pal_block[plte_data_len:pal_block_len]
+                    trns_alpha = trns_part[: self.colors_per_palette]
+                    trns_crc = trns_part[self.colors_per_palette : trns_data_len]
+                    self.png_trns_lens.append(self.colors_per_palette)
+
+                    pal: list[int] = []
+                    for c_i in range(self.colors_per_palette):
+                        r = plte_rgb[c_i * 3]
+                        g = plte_rgb[c_i * 3 + 1]
+                        b = plte_rgb[c_i * 3 + 2]
+                        a = trns_alpha[c_i]
+                        pal.append((a << 24) | (r << 16) | (g << 8) | b)
+                    self.palettes.append(pal)
+
+                    png_bytes = (
+                        self.png_header_41 + plte_part + self.png_trns_8 + trns_alpha + trns_crc + self.png_idat_iend
+                    )
+                    atlas = QImage.fromData(png_bytes, "PNG")
+                    self.png_atlases.append(atlas.convertToFormat(QImage.Format_ARGB32))
+            else:
+                if pos + 53 > n:
+                    raise ValueError("Truncated PNG atlas header.")
+                self.num_palettes = buf[pos]
+                pos += 1
+                self.colors_per_palette = buf[pos]
+                pos += 1
+                if self.colors_per_palette == 0:
+                    self.colors_per_palette = 256
+                if self.num_palettes <= 0:
+                    raise ValueError("PNG atlas palette count is 0.")
+                idat_iend_len, pos = _read_u16(buf, pos)
+                if pos + 49 + idat_iend_len > n:
+                    raise ValueError("Truncated PNG atlas IDAT/IEND block.")
+
+                self.png_header_41 = buf[pos : pos + 41]
+                pos += 41
+                self.png_trns_8 = buf[pos : pos + 8]
+                pos += 8
+                self.png_idat_iend = buf[pos : pos + idat_iend_len]
+                pos += idat_iend_len
+
+                if not self.png_header_41.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise ValueError("Invalid PNG atlas signature.")
+
+                plte_data_len = self.colors_per_palette * 3 + 4
+                for _ in range(self.num_palettes):
+                    if pos + 1 > n:
+                        raise ValueError("Truncated PNG atlas tRNS length.")
+                    trns_len = buf[pos]
+                    pos += 1
+                    self.png_trns_lens.append(trns_len)
+                    pal_block_len = plte_data_len + trns_len + 4
+                    if pos + pal_block_len > n:
+                        raise ValueError("Truncated PNG atlas palette block.")
+                    pal_block = buf[pos : pos + pal_block_len]
+                    pos += pal_block_len
+
+                    plte_part = pal_block[:plte_data_len]
+                    plte_rgb = plte_part[: self.colors_per_palette * 3]
+                    trns_raw = pal_block[plte_data_len : plte_data_len + trns_len]
+                    trns_crc = pal_block[plte_data_len + trns_len : pal_block_len]
+                    padded_trns = trns_raw + (b"\xff" * max(0, self.colors_per_palette - trns_len))
+
+                    pal: list[int] = []
+                    for c_i in range(self.colors_per_palette):
+                        r = plte_rgb[c_i * 3]
+                        g = plte_rgb[c_i * 3 + 1]
+                        b = plte_rgb[c_i * 3 + 2]
+                        a = padded_trns[c_i]
+                        pal.append((a << 24) | (r << 16) | (g << 8) | b)
+                    self.palettes.append(pal)
+
+                    png_bytes = self.png_header_41 + plte_part + self.png_trns_8 + padded_trns + trns_crc + self.png_idat_iend
+                    atlas = QImage.fromData(png_bytes, "PNG")
+                    self.png_atlases.append(atlas.convertToFormat(QImage.Format_ARGB32))
         else:
             raise ValueError(f"Unsupported BSprite flags: 0x{self.flags:08X}")
 
@@ -745,7 +803,8 @@ class BSprite:
         alpha_tag = f" + {alpha_bits} AlphaMap" if self.alpha_map is not None else ""
         lzma_tag = " [LZMA]" if self.lzma_compressed else ""
         if (self.flags & 0x20000000) != 0:
-            return f"PNG Atlas ({self.num_palettes} pal x {self.colors_per_palette} col){off_tag}{alpha_tag}{lzma_tag}"
+            kind = "PNG Atlas Full" if self.png_embedded_full else "PNG Atlas"
+            return f"{kind} ({self.num_palettes} pal x {self.colors_per_palette} col){off_tag}{alpha_tag}{lzma_tag}"
         pal_name = {17476: "ARGB4444", 25861: "RGB565"}.get(self.pal_format, f"Pal:{self.pal_format}")
         fmt_name = {
             25840: "BitRLE",
@@ -1097,26 +1156,42 @@ class BSprite:
                 out.extend(chunk)
 
         elif (self.flags & 0x20000000) != 0:
-            out.append(self.num_palettes & 0xFF)
-            out.append(0 if self.colors_per_palette == 256 else (self.colors_per_palette & 0xFF))
-            out.extend(struct.pack("<H", len(self.png_idat_iend)))
-            out.extend(self.png_header_41)
-            out.extend(self.png_trns_8)
-            out.extend(self.png_idat_iend)
+            if self.png_embedded_full:
+                plte0, plte_crc0, trns0, trns_crc0 = self._build_png_atlas_bytes(0)
+                template_png = (
+                    self.png_header_41 + plte0 + plte_crc0 + self.png_trns_8 + trns0 + trns_crc0 + self.png_idat_iend
+                )
+                out.extend(struct.pack("<H", len(template_png)))
+                out.extend(template_png)
+                out.append(self.num_palettes & 0xFF)
+                out.append(0 if self.colors_per_palette == 256 else (self.colors_per_palette & 0xFF))
+                for pal_idx in range(self.num_palettes):
+                    plte_rgb, plte_crc, padded_trns, trns_crc = self._build_png_atlas_bytes(pal_idx)
+                    out.extend(plte_rgb)
+                    out.extend(plte_crc)
+                    out.extend(padded_trns)
+                    out.extend(trns_crc)
+            else:
+                out.append(self.num_palettes & 0xFF)
+                out.append(0 if self.colors_per_palette == 256 else (self.colors_per_palette & 0xFF))
+                out.extend(struct.pack("<H", len(self.png_idat_iend)))
+                out.extend(self.png_header_41)
+                out.extend(self.png_trns_8)
+                out.extend(self.png_idat_iend)
 
-            for pal_idx in range(self.num_palettes):
-                plte_rgb, plte_crc, padded_trns, trns_crc = self._build_png_atlas_bytes(pal_idx)
-                trns_len = self.colors_per_palette
-                while trns_len > 0 and padded_trns[trns_len - 1] == 0xFF:
-                    trns_len -= 1
-                if pal_idx < len(self.png_trns_lens):
-                    trns_len = max(trns_len, self.png_trns_lens[pal_idx])
-                trns_len = min(255, trns_len)
-                out.append(trns_len & 0xFF)
-                out.extend(plte_rgb)
-                out.extend(plte_crc)
-                out.extend(padded_trns[:trns_len])
-                out.extend(trns_crc)
+                for pal_idx in range(self.num_palettes):
+                    plte_rgb, plte_crc, padded_trns, trns_crc = self._build_png_atlas_bytes(pal_idx)
+                    trns_len = self.colors_per_palette
+                    while trns_len > 0 and padded_trns[trns_len - 1] == 0xFF:
+                        trns_len -= 1
+                    if pal_idx < len(self.png_trns_lens):
+                        trns_len = max(trns_len, self.png_trns_lens[pal_idx])
+                    trns_len = min(255, trns_len)
+                    out.append(trns_len & 0xFF)
+                    out.extend(plte_rgb)
+                    out.extend(plte_crc)
+                    out.extend(padded_trns[:trns_len])
+                    out.extend(trns_crc)
 
         out.extend(self.trailing_bytes)
         raw_out = bytes(out)
@@ -1737,13 +1812,25 @@ class BrickTilesetResolver:
         self.brick_rules: dict[tuple[int, int], tuple[int, int]] = {}
         self.world_configs: list[list[int]] = []
 
+        tag2_lens = [
+            len(rec.get("values", []))
+            for rec in brick_properties
+            if int(rec.get("tag", -1)) == 2
+        ]
+        max_tag2_len = max(tag2_lens, default=0)
+        self.compact_brick_defs: bool = (self.tile_px == 4) or (0 < max_tag2_len <= 12)
+        self._rule_w_idx: int = 5 if self.compact_brick_defs else 6
+        self._rule_h_idx: int = 6 if self.compact_brick_defs else 7
+        self._overlay_offset_idx: int = 7 if self.compact_brick_defs else 8
+        self._overlay_anim_idx: int = 8 if self.compact_brick_defs else 9
+
         for rec in brick_properties:
             tag = int(rec.get("tag", -1))
             vals = [int(v) for v in rec.get("values", [])]
-            if tag == 2 and len(vals) >= 8:
+            if tag == 2 and len(vals) > self._rule_h_idx:
                 mat, var = vals[1], vals[2]
                 self.brick_defs[(mat, var)] = vals
-                self.brick_rules[(mat, var)] = (vals[6], vals[7])
+                self.brick_rules[(mat, var)] = (vals[self._rule_w_idx], vals[self._rule_h_idx])
             elif tag == 6 and len(vals) >= 5:
                 self.world_configs.append(vals)
 
@@ -1791,10 +1878,15 @@ class BrickTilesetResolver:
             candidates = ((21, 30), (20, 29), (18, 27), (17, 26))
         elif self.tile_px == 5:
             candidates = ((20, 29), (19, 27), (17, 26), (18, 27), (21, 30))
+        elif self.tile_px == 4:
+            candidates = ((19, 27), (20, 29), (17, 26), (18, 27), (21, 30))
         else:
             candidates = ((20, 29), (21, 30), (18, 27), (17, 26))
 
-        ov_offsets = sorted({vals[8] for vals in self.brick_defs.values() if len(vals) > 8 and vals[8] >= 0})
+        ov_idx = self._overlay_offset_idx
+        ov_offsets = sorted({
+            vals[ov_idx] for vals in self.brick_defs.values() if len(vals) > ov_idx and vals[ov_idx] >= 0
+        })
         if not ov_offsets:
             return candidates[0]
 
@@ -2129,9 +2221,10 @@ class BrickTilesetResolver:
 
         bdef = self.get_brick_def(tile_id)
         brick_t = bdef[3] if bdef and len(bdef) > 3 else -1
-        behavior = bdef[5] if bdef and len(bdef) > 5 else -1
-        overlay_offset = bdef[8] if bdef and len(bdef) > 8 else -1
-        overlay_anim = bdef[9] if bdef and len(bdef) > 9 else 0
+        beh_idx = 4 if self.compact_brick_defs else 5
+        behavior = bdef[beh_idx] if bdef and len(bdef) > beh_idx else -1
+        overlay_offset = bdef[self._overlay_offset_idx] if bdef and len(bdef) > self._overlay_offset_idx else -1
+        overlay_anim = bdef[self._overlay_anim_idx] if bdef and len(bdef) > self._overlay_anim_idx else 0
 
         parts: list[tuple[QImage, int, int]] = []
 

@@ -565,6 +565,20 @@ class LevelEditorTab(QtWidgets.QWidget):
                         pm = QtGui.QPixmap.fromImage(canvas)
             except Exception:
                 pm = QtGui.QPixmap()
+
+        # Fallback for SGH-B3000 builds whose board background lives in /bg[0] BSprite
+        if pm.isNull():
+            bg_arch = self._jar_session.resolve_name("bg")
+            if bg_arch is not None:
+                try:
+                    bg_entries = read_archive_bytes(self._jar_session.read_file(bg_arch))
+                    if bg_entries and bg_entries[0]:
+                        sp = BSprite(bg_entries[0])
+                        img = sp.render_frame(0, 0, preserve_origin=True)
+                        if not img.isNull():
+                            pm = QtGui.QPixmap.fromImage(img)
+                except Exception:
+                    pm = QtGui.QPixmap()
         self._world_bg_cache[cache_key] = pm
         return pm
 

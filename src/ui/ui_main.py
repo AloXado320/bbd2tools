@@ -21,7 +21,7 @@ from src.ui.ui_subgrid import MovingSubgridTab
 from src.ui.ui_tileset import TilesetBlockEditorTab
 
 
-KNOWN_ARCHIVES = ("snd", "l", "s", "sm", "sm1", "sb", "si", "si1", "si2", "d1")
+KNOWN_ARCHIVES = ("snd", "l", "s", "sm", "sm1", "smap1", "smap2", "sb", "si", "si1", "si2", "d1", "d2", "dF")
 QAction = getattr(QtGui, "QAction", None) or QtWidgets.QAction
 
 
@@ -273,7 +273,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if logical in ("si", "si1") and self.level_model is not None:
             self._rebuild_tileset_resolver()
             self._reload_level_tabs()
-        elif logical == "d1" and self.font_dialog is not None and self.font_dialog.isVisible():
+        elif logical in ("d1", "df") and self.font_dialog is not None and self.font_dialog.isVisible():
             self.font_dialog.load_archives(self.archive_tab.archive_buffers)
 
     def _on_archive_entry_replaced(self, archive_name: str, _: int) -> None:
@@ -288,12 +288,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self._rebuild_tileset_resolver()
             self._reload_level_tabs()
             self.rules_tab.load_model(self.level_model)
-        elif logical in ("si", "si1", "si2", "sm", "sm1", "sb", "d1"):
+        elif logical in ("si", "si1", "si2", "sm", "sm1", "smap1", "smap2", "sb", "d1", "d2", "df"):
             self.sprite_tab.load_archives(self.archive_tab.archive_buffers)
             if logical in ("si", "si1") and self.level_model is not None:
                 self._rebuild_tileset_resolver()
                 self._reload_level_tabs()
-            elif logical == "d1" and self.font_dialog is not None and self.font_dialog.isVisible():
+            elif logical in ("d1", "df") and self.font_dialog is not None and self.font_dialog.isVisible():
                 self.font_dialog.load_archives(self.archive_tab.archive_buffers)
         elif logical == "s":
             self.string_tab.load_model(decode_string_archive_model(write_archive_bytes(payloads)))

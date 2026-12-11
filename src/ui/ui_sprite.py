@@ -10,7 +10,7 @@ from src.sprite_loader import (
 )
 
 
-SPRITE_ARCHIVES = ("si", "si1", "si2", "sm", "sm1", "sb", "d1")
+SPRITE_ARCHIVES = ("si", "si1", "si2", "sm", "sm1", "smap1", "smap2", "sb", "d1", "d2", "df")
 
 TRANSFORM_LABELS: tuple[tuple[int, str], ...] = (
     (0, "0 - None"),
@@ -495,7 +495,7 @@ class SpriteEditorTab(QtWidgets.QWidget):
         self.archive_combo.blockSignals(True)
         self.archive_combo.clear()
         for name in buffers.keys():
-            if name.lstrip("/") in SPRITE_ARCHIVES:
+            if name.lstrip("/").lower() in SPRITE_ARCHIVES:
                 self.archive_combo.addItem(name)
         self.archive_combo.blockSignals(False)
 
@@ -634,6 +634,9 @@ class SpriteEditorTab(QtWidgets.QWidget):
         lo, hi = self._sprite._fmod_offset_limits()
         self.spin_fmod_ox.setRange(lo, hi)
         self.spin_fmod_oy.setRange(lo, hi)
+        alo, ahi = self._sprite._aframe_offset_limits()
+        self.spin_af_ox.setRange(alo, ahi)
+        self.spin_af_oy.setRange(alo, ahi)
 
         self.chk_apply_alpha.blockSignals(True)
         self.chk_alpha_mask.blockSignals(True)

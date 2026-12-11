@@ -714,11 +714,11 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             arch, idx = self._resolver.resolve_si_source(SI_FALLING_BLOCK_ENTRY)
             return (arch, idx, "Animations", 1)
         if overlay_offset >= 0:
-            arch, idx = self._resolver.resolve_si_source(20 + overlay_offset)
+            arch, idx = self._resolver.resolve_overlay_source(overlay_offset)
             anim_id = 0 if behavior in (12, 13, 14, 20) else overlay_anim
             return (arch, idx, "Animations", anim_id)
         if behavior == 19:
-            arch, idx = self._resolver.resolve_si_source(SI_SWITCH_ENTRY)
+            arch, idx = self._resolver.resolve_switch_source()
             return (arch, idx, "Frames", 0)
         return None
 
@@ -781,13 +781,13 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
                 parts.extend(sp.collect_anim_render_parts(1, 0, 0, 0, 0))
         else:
             if behavior == 19:
-                sw_sp = self._resolver.get_si_sprite(SI_SWITCH_ENTRY)
+                sw_sp = self._resolver.get_switch_sprite()
                 if sw_sp is not None:
                     for k in range(pw):
                         f_id = 0 if k == 0 else (2 if k == pw - 1 else 1)
                         parts.extend(sw_sp.collect_frame_render_parts(f_id, k * tp, 0, 0))
             if overlay_offset >= 0:
-                ov_sp = self._resolver.get_si_sprite(20 + overlay_offset)
+                ov_sp = self._resolver.get_overlay_sprite(overlay_offset)
                 if ov_sp is not None:
                     is_centered = behavior in (12, 13, 14, 20)
                     anim_id = 0 if is_centered else overlay_anim

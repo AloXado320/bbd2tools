@@ -394,15 +394,24 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
         self._font_sprite = None
         self._icon_cache.clear()
 
+        df_name = ""
         for name in buffers.keys():
-            if name.lstrip("/").lower() == "d1":
+            low = name.lstrip("/").lower()
+            if low == "d1":
                 self._d1_name = name
-                break
+            elif low == "df":
+                df_name = name
 
         self.font_combo.blockSignals(True)
         self.font_combo.clear()
         self.bank_combo.blockSignals(True)
         self.bank_combo.clear()
+
+        if df_name:
+            df_entries = buffers[df_name]
+            for idx, blob in enumerate(df_entries):
+                if blob and is_valid_bsprite(blob):
+                    self.font_combo.addItem(f"/dF[{idx:02d}] Font", (df_name, idx))
 
         if self._d1_name:
             entries = buffers[self._d1_name]
@@ -422,7 +431,7 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
                 if idx >= len(entries) or not entries[idx] or not is_valid_bsprite(entries[idx]):
                     continue
                 role = "Primary Font" if idx == 2 else ("Secondary Font" if idx == 3 else f"d1 Sprite #{idx:02d}")
-                self.font_combo.addItem(f"[{idx:02d}] {role}", idx)
+                self.font_combo.addItem(f"[{idx:02d}] {role}", (self._d1_name, idx))
 
         self.font_combo.blockSignals(False)
         self.bank_combo.blockSignals(False)
@@ -457,19 +466,19 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
         )
 
     def _on_font_changed(self, _: int) -> None:
-        if not self._d1_name or self.font_combo.count() == 0:
+        if self.font_combo.count() == 0:
             self._font_sprite = None
             return
 
-        entries = self._archive_buffers[self._d1_name]
-        entry_idx = int(self.font_combo.currentData())
+        arch_name, entry_idx = self.font_combo.currentData()
+        entries = self._archive_buffers.get(arch_name, [])
         try:
             sp = BSprite(entries[entry_idx])
-            alpha_idx = detect_alpha_map_index(self._d1_name, entries, entry_idx, sp)
+            alpha_idx = detect_alpha_map_index(arch_name, entries, entry_idx, sp)
             if alpha_idx is not None:
                 sp.set_alpha_map(entries[alpha_idx])
         except Exception as exc:
-            self.status_message.emit(f"Could not parse {self._d1_name}[{entry_idx}]: {exc}")
+            self.status_message.emit(f"Could not parse {arch_name}[{entry_idx}]: {exc}")
             return
 
         self._font_sprite = sp

@@ -37,12 +37,21 @@ SI_SWITCH_ENTRY = 29         # Switch bricks (behavior == 19)
 VALID_PAL_FORMATS = (17476, 25861)
 VALID_DATA_FORMATS = (25840, 10225, 22258, 5632, 1024, 512, 22018)
 
-# Known (sprite_entry -> alpha_entry) pairs across s40v3a & s8000 builds
+# Known (sprite_entry -> alpha_entry) pairs across s40v3a, s8000, vivaz & n6260s builds
 KNOWN_ALPHA_PAIRS: dict[str, dict[int, int]] = {
-    "d1": {9: 10, 11: 12},
-    "si": {2: 3, 4: 5, 18: 19, 30: 31, 37: 38, 43: 44, 45: 46, 50: 51},
-    "sm": {11: 12, 12: 13},
-    "sb": {2: 3},
+    "df": {0: 1, 2: 3, 4: 5},
+    "d1": {1: 2, 3: 4, 7: 8, 9: 10, 11: 12},
+    "si": {
+        2: 3, 4: 5,
+        16: 17, 18: 19,
+        27: 28, 29: 30, 30: 31,
+        36: 37, 37: 38,
+        42: 43, 43: 44, 44: 45, 45: 46,
+        49: 50, 50: 51,
+    },
+    "sm": {3: 4, 11: 12, 12: 13, 43: 44},
+    "smap1": {0: 1, 3: 4},
+    "sb": {2: 3, 8: 9},
 }
 
 
@@ -126,14 +135,15 @@ def detect_alpha_map_index(
 ) -> int | None:
     """Detect whether a BSprite entry has a paired external alpha map in the same archive."""
     expected_len = sprite.expected_alpha_size()
+    packed_len = sprite.expected_packed_alpha_size()
     if expected_len <= 0:
         return None
 
-    # 1. Prefer exact byte-length match on the immediately following non-BSprite entry
+    # 1. Prefer exact byte-length match (full 1B/px or packed 4-bit) on the immediately following entry
     next_idx = sprite_idx + 1
     if (
         0 <= next_idx < len(entries)
-        and len(entries[next_idx]) == expected_len
+        and len(entries[next_idx]) in (expected_len, packed_len)
         and not is_valid_bsprite(entries[next_idx])
     ):
         return next_idx
@@ -141,10 +151,11 @@ def detect_alpha_map_index(
     # 2. Fallback to known pairs (>= expected_len) for builds with padded alpha maps
     logical = archive_name.lstrip("/").lower()
     known_idx = KNOWN_ALPHA_PAIRS.get(logical, {}).get(sprite_idx)
+    min_len = min(expected_len, packed_len) if packed_len > 0 else expected_len
     if (
         known_idx is not None
         and 0 <= known_idx < len(entries)
-        and len(entries[known_idx]) >= expected_len
+        and len(entries[known_idx]) >= min_len
         and not is_valid_bsprite(entries[known_idx])
     ):
         return known_idx
@@ -158,7 +169,9 @@ class BSprite:
     def __init__(self, raw: bytes, strict: bool = False, alpha_map: bytes | None = None) -> None:
         self.version: int = 0
         self.fmod_offset_bytes: int = 1  # 1 = int8 (s40v3a), 2 = int16 (s8000 / hi-res)
+        self.aframe_offset_bytes: int = 1  # 1 = int8, 2 = int16 (n6260s)
         self.alpha_8bit: bool = False    # False = 4-bit nibble * 17, True = full 8-bit alpha
+        self.alpha_packed_4bit: bool = False  # True when alpha_map packs 2 pixels per byte (n6260s)
         self.num_modules: int = 0
         self.mod_x: list[int] = []
         self.mod_y: list[int] = []
@@ -213,7 +226,9 @@ class BSprite:
     def _reset_parsed_fields(self) -> None:
         self.version = 0
         self.fmod_offset_bytes = 1
+        self.aframe_offset_bytes = 1
         self.alpha_8bit = False
+        self.alpha_packed_4bit = False
         self.num_modules = 0
         self.mod_x = []
         self.mod_y = []
@@ -250,28 +265,28 @@ class BSprite:
         self.trailing_bytes = b""
 
     def _parse_auto(self, buf: bytes, strict: bool = False) -> None:
-        """Try 8-bit and 16-bit fmod offsets and select the structurally valid layout."""
+        """Try (fmod, aframe) offset widths (1,1), (2,1), (2,2) and select the valid layout."""
         errors: list[str] = []
-        best_width: int | None = None
+        best_pair: tuple[int, int] | None = None
         best_tail = 10**9
 
-        for width in (1, 2):
+        for f_width, a_width in ((1, 1), (2, 1), (2, 2)):
             self._reset_parsed_fields()
             try:
-                self._parse_attempt(buf, fmod_offset_bytes=width)
+                self._parse_attempt(buf, fmod_offset_bytes=f_width, aframe_offset_bytes=a_width)
                 tail_len = len(self.trailing_bytes)
                 if tail_len < best_tail:
                     best_tail = tail_len
-                    best_width = width
+                    best_pair = (f_width, a_width)
                 if tail_len == 0:
                     break
             except Exception as exc:
-                errors.append(f"{width}B-fmod: {exc}")
+                errors.append(f"{f_width}B-fm/{a_width}B-af: {exc}")
 
-        if best_width is not None:
-            if self.fmod_offset_bytes != best_width:
+        if best_pair is not None:
+            if (self.fmod_offset_bytes, self.aframe_offset_bytes) != best_pair:
                 self._reset_parsed_fields()
-                self._parse_attempt(buf, fmod_offset_bytes=best_width)
+                self._parse_attempt(buf, fmod_offset_bytes=best_pair[0], aframe_offset_bytes=best_pair[1])
             return
 
         if strict:
@@ -279,15 +294,16 @@ class BSprite:
 
         # Final best-effort fallback when strict=False
         self._reset_parsed_fields()
-        self._parse_attempt(buf, fmod_offset_bytes=1)
+        self._parse_attempt(buf, fmod_offset_bytes=1, aframe_offset_bytes=1)
 
-    def _parse_attempt(self, buf: bytes, fmod_offset_bytes: int) -> None:
+    def _parse_attempt(self, buf: bytes, fmod_offset_bytes: int, aframe_offset_bytes: int = 1) -> None:
         n = len(buf)
         if n < 12:
             raise ValueError(f"Buffer too small ({n} bytes).")
 
         pos = 0
         self.fmod_offset_bytes = fmod_offset_bytes
+        self.aframe_offset_bytes = aframe_offset_bytes
         self.alpha_8bit = fmod_offset_bytes == 2
         self.version = buf[pos]
         pos += 1
@@ -351,16 +367,19 @@ class BSprite:
             raise ValueError("Truncated aframe count.")
         num_aframes, pos = _read_u16(buf, pos)
         if num_aframes > 0:
-            if pos + num_aframes * 5 > n:
+            need = num_aframes * (3 + 2 * aframe_offset_bytes)
+            if pos + need > n:
                 raise ValueError("Truncated aframe table.")
             self.aframe_id = list(buf[pos : pos + num_aframes])
             pos += num_aframes
             self.aframe_dur = list(buf[pos : pos + num_aframes])
             pos += num_aframes
-            self.aframe_ox = list(struct.unpack_from(f"<{num_aframes}b", buf, pos))
-            pos += num_aframes
-            self.aframe_oy = list(struct.unpack_from(f"<{num_aframes}b", buf, pos))
-            pos += num_aframes
+            a_fmt = f"<{num_aframes}{'h' if aframe_offset_bytes == 2 else 'b'}"
+            a_bytes = num_aframes * aframe_offset_bytes
+            self.aframe_ox = list(struct.unpack_from(a_fmt, buf, pos))
+            pos += a_bytes
+            self.aframe_oy = list(struct.unpack_from(a_fmt, buf, pos))
+            pos += a_bytes
             self.aframe_flags = list(buf[pos : pos + num_aframes])
             pos += num_aframes
 
@@ -516,8 +535,17 @@ class BSprite:
     def expected_alpha_size(self) -> int:
         return sum(w * h for w, h in zip(self.mod_w, self.mod_h) if w > 0 and h > 0)
 
+    def expected_packed_alpha_size(self) -> int:
+        return sum((((w + 1) >> 1) * h) for w, h in zip(self.mod_w, self.mod_h) if w > 0 and h > 0)
+
     def set_alpha_map(self, raw: bytes | None) -> None:
         self.alpha_map = bytearray(raw) if raw is not None else None
+        if raw is not None:
+            full_sz = self.expected_alpha_size()
+            packed_sz = self.expected_packed_alpha_size()
+            self.alpha_packed_4bit = (len(raw) < full_sz) and (packed_sz > 0) and (len(raw) >= packed_sz)
+        else:
+            self.alpha_packed_4bit = False
         self.clear_caches()
 
     def get_alpha_map_bytes(self) -> bytes | None:
@@ -531,14 +559,86 @@ class BSprite:
             self.clear_caches()
 
     def get_module_alpha_slice(self, mod_idx: int) -> tuple[int, int]:
+        def _mod_len(w: int, h: int) -> int:
+            if w <= 0 or h <= 0:
+                return 0
+            if self.alpha_packed_4bit:
+                return ((w + 1) >> 1) * h
+            return w * h
+
         offset = 0
         for i in range(mod_idx):
-            w, h = self.mod_w[i], self.mod_h[i]
-            if w > 0 and h > 0:
-                offset += w * h
-        w, h = self.mod_w[mod_idx], self.mod_h[mod_idx]
-        size = (w * h) if (w > 0 and h > 0) else 0
+            offset += _mod_len(self.mod_w[i], self.mod_h[i])
+        size = _mod_len(self.mod_w[mod_idx], self.mod_h[mod_idx])
         return offset, offset + size
+
+    def _read_module_alpha_values(self, mod_idx: int) -> list[int] | None:
+        """Decode a module's external alpha map (1B/px or packed 4-bit nibbles per d_n6260s.java)."""
+        if self.alpha_map is None or not (0 <= mod_idx < self.num_modules):
+            return None
+        w, h = self.mod_w[mod_idx], self.mod_h[mod_idx]
+        if w <= 0 or h <= 0:
+            return None
+
+        if not self.alpha_packed_4bit:
+            start, end = self.get_module_alpha_slice(mod_idx)
+            if end > len(self.alpha_map):
+                return None
+            return [self._decode_alpha_byte(self.alpha_map[start + p_i]) for p_i in range(w * h)]
+
+        # Packed 4-bit nibbles (2 pixels/byte, row padded to even nibble count)
+        n9 = 0
+        for i in range(mod_idx):
+            mw, mh = self.mod_w[i], self.mod_h[i]
+            if mw > 0 and mh > 0:
+                n9 += ((mw + 1) & ~1) * mh
+
+        out = [0] * (w * h)
+        n13 = 0
+        amap = self.alpha_map
+        amap_len = len(amap)
+        odd_w = (w & 1) != 0
+        for p_i in range(w * h):
+            b_pos = (n9 + p_i + n13) >> 1
+            if 0 <= b_pos < amap_len:
+                raw_b = amap[b_pos]
+                nib = (raw_b & 0xF0) if ((n9 + p_i) & 1) == 0 else ((raw_b << 4) & 0xF0)
+                out[p_i] = nib | (nib >> 4)
+            if odd_w and (p_i % w) == 0:
+                n13 += 1
+        return out
+
+    def _write_module_alpha_values(self, mod_idx: int, alpha_vals: list[int]) -> None:
+        if self.alpha_map is None:
+            return
+        w, h = self.mod_w[mod_idx], self.mod_h[mod_idx]
+        if not self.alpha_packed_4bit:
+            start, end = self.get_module_alpha_slice(mod_idx)
+            if end > len(self.alpha_map):
+                self.alpha_map.extend(b"\xff" * (end - len(self.alpha_map)))
+            self.alpha_map[start:end] = bytes(self._encode_alpha_byte(v) for v in alpha_vals[: w * h])
+            return
+
+        n9 = 0
+        for i in range(mod_idx):
+            mw, mh = self.mod_w[i], self.mod_h[i]
+            if mw > 0 and mh > 0:
+                n9 += ((mw + 1) & ~1) * mh
+        need_bytes = (n9 + ((w + 1) & ~1) * h) >> 1
+        if need_bytes > len(self.alpha_map):
+            self.alpha_map.extend(b"\xff" * (need_bytes - len(self.alpha_map)))
+
+        n13 = 0
+        odd_w = (w & 1) != 0
+        for p_i in range(w * h):
+            b_pos = (n9 + p_i + n13) >> 1
+            nib = (alpha_vals[p_i] >> 4) & 0x0F
+            if ((n9 + p_i) & 1) == 0:
+                self.alpha_map[b_pos] = (self.alpha_map[b_pos] & 0x0F) | (nib << 4)
+            else:
+                self.alpha_map[b_pos] = (self.alpha_map[b_pos] & 0xF0) | nib
+            if odd_w and (p_i % w) == 0:
+                n13 += 1
 
     def _decode_alpha_byte(self, raw_b: int) -> int:
         if self.alpha_8bit:
@@ -552,18 +652,13 @@ class BSprite:
         return ((alpha_val >> 4) & 0x0F) * 17
 
     def get_module_alpha_image(self, mod_idx: int) -> QImage:
-        if self.alpha_map is None or not (0 <= mod_idx < self.num_modules):
+        alpha_vals = self._read_module_alpha_values(mod_idx)
+        if alpha_vals is None:
             return QImage()
         w, h = self.mod_w[mod_idx], self.mod_h[mod_idx]
-        if w <= 0 or h <= 0:
-            return QImage()
-        start, end = self.get_module_alpha_slice(mod_idx)
-        if end > len(self.alpha_map):
-            return QImage()
 
         buf = bytearray(w * h * 4)
-        for p_i in range(w * h):
-            a8 = self._decode_alpha_byte(self.alpha_map[start + p_i])
+        for p_i, a8 in enumerate(alpha_vals):
             argb = 0xFF000000 | (a8 << 16) | (a8 << 8) | a8
             struct.pack_into("<I", buf, p_i * 4, argb)
         return QImage(bytes(buf), w, h, w * 4, QImage.Format_ARGB32).copy()
@@ -588,23 +683,25 @@ class BSprite:
             img.pixelColor(x, y).alpha() < 255 for y in range(h) for x in range(w)
         )
 
-        new_alpha = bytearray(w * h)
+        new_alpha: list[int] = [0] * (w * h)
         for y in range(h):
             row_off = y * w
             for x in range(w):
                 qc = img.pixelColor(x, y)
                 val = qc.alpha() if has_transparency else ((qc.red() * 299 + qc.green() * 587 + qc.blue() * 114) // 1000)
-                new_alpha[row_off + x] = self._encode_alpha_byte(val)
+                new_alpha[row_off + x] = val & 0xFF
 
-        start, end = self.get_module_alpha_slice(mod_idx)
-        if end > len(self.alpha_map):
-            self.alpha_map.extend(b"\xff" * (end - len(self.alpha_map)))
-        self.alpha_map[start:end] = new_alpha
+        self._write_module_alpha_values(mod_idx, new_alpha)
         self.clear_caches()
 
     def format_summary(self) -> str:
-        off_tag = " [16b-off]" if self.fmod_offset_bytes == 2 else ""
-        alpha_bits = "8-bit" if self.alpha_8bit else "4-bit"
+        if self.aframe_offset_bytes == 2:
+            off_tag = " [16b-fm/af]"
+        elif self.fmod_offset_bytes == 2:
+            off_tag = " [16b-fm]"
+        else:
+            off_tag = ""
+        alpha_bits = "4-bit packed" if self.alpha_packed_4bit else ("8-bit" if self.alpha_8bit else "4-bit")
         alpha_tag = f" + {alpha_bits} AlphaMap" if self.alpha_map is not None else ""
         if (self.flags & 0x20000000) != 0:
             return f"PNG Atlas ({self.num_palettes} pal x {self.colors_per_palette} col){off_tag}{alpha_tag}"
@@ -710,7 +807,7 @@ class BSprite:
 
         color_cache: dict[tuple[int, int, int, int], int] = {}
         new_indices = bytearray(new_w * new_h)
-        new_alpha = bytearray(new_w * new_h) if use_external_alpha else None
+        new_alpha: list[int] | None = ([0] * (new_w * new_h)) if use_external_alpha else None
 
         for y in range(new_h):
             row_off = y * new_w
@@ -719,7 +816,7 @@ class BSprite:
                 a, r, g, b = qc.alpha(), qc.red(), qc.green(), qc.blue()
 
                 if new_alpha is not None:
-                    new_alpha[row_off + x] = self._encode_alpha_byte(a)
+                    new_alpha[row_off + x] = a & 0xFF
                     key = (255, r, g, b)
                 else:
                     key = (a, r, g, b)
@@ -748,10 +845,7 @@ class BSprite:
                 new_indices[row_off + x] = best
 
         if self.alpha_map is not None and new_alpha is not None:
-            start, end = self.get_module_alpha_slice(mod_idx)
-            if end > len(self.alpha_map):
-                self.alpha_map.extend(b"\xff" * (end - len(self.alpha_map)))
-            self.alpha_map[start:end] = new_alpha
+            self._write_module_alpha_values(mod_idx, new_alpha)
 
         self.mod_w[mod_idx] = new_w
         self.mod_h[mod_idx] = new_h
@@ -914,10 +1008,11 @@ class BSprite:
         num_aframes = len(self.aframe_id)
         out.extend(struct.pack("<H", num_aframes))
         if num_aframes > 0:
+            a_fmt = f"<{num_aframes}{'h' if self.aframe_offset_bytes == 2 else 'b'}"
             out.extend(bytes(v & 0xFF for v in self.aframe_id))
             out.extend(bytes(v & 0xFF for v in self.aframe_dur))
-            out.extend(struct.pack(f"<{num_aframes}b", *self.aframe_ox))
-            out.extend(struct.pack(f"<{num_aframes}b", *self.aframe_oy))
+            out.extend(struct.pack(a_fmt, *self.aframe_ox))
+            out.extend(struct.pack(a_fmt, *self.aframe_oy))
             out.extend(bytes(v & 0xFF for v in self.aframe_flags))
 
         num_anims = len(self.anim_aframe_count)
@@ -1087,16 +1182,14 @@ class BSprite:
         indices = self._decode_indices(self.module_chunks[mod_idx], w * h)
         argb_buf = bytearray(w * h * 4)
 
-        alpha_start = -1
+        alpha_vals = None
         if self.alpha_map is not None and self.alpha_view_mode == "rgba":
-            s_off, e_off = self.get_module_alpha_slice(mod_idx)
-            if e_off <= len(self.alpha_map):
-                alpha_start = s_off
+            alpha_vals = self._read_module_alpha_values(mod_idx)
 
-        if alpha_start >= 0:
+        if alpha_vals is not None:
             for p_i, c_idx in enumerate(indices):
                 rgb = (pal[c_idx] if c_idx < len(pal) else 0) & 0x00FFFFFF
-                a8 = self._decode_alpha_byte(self.alpha_map[alpha_start + p_i])
+                a8 = 0 if rgb == 0xFF00FF else alpha_vals[p_i]
                 struct.pack_into("<I", argb_buf, p_i * 4, (a8 << 24) | rgb)
         else:
             for p_i, c_idx in enumerate(indices):
@@ -1242,6 +1335,9 @@ class BSprite:
 
     def _fmod_offset_limits(self) -> tuple[int, int]:
         return (-32768, 32767) if self.fmod_offset_bytes == 2 else (-128, 127)
+
+    def _aframe_offset_limits(self) -> tuple[int, int]:
+        return (-32768, 32767) if self.aframe_offset_bytes == 2 else (-128, 127)
 
     def _rebuild_frame_starts(self) -> None:
         self.frame_fmod_start = []
@@ -1406,11 +1502,12 @@ class BSprite:
         if not (0 <= local_idx < count):
             raise IndexError(f"Anim-frame index out of range: {local_idx}")
 
+        lo, hi = self._aframe_offset_limits()
         idx = self.anim_aframe_start[anim_idx] + local_idx
         frame_id = max(0, min(1023, int(frame_id)))
         dur = max(0, min(255, int(dur)))
-        ox = max(-128, min(127, int(ox)))
-        oy = max(-128, min(127, int(oy)))
+        ox = max(lo, min(hi, int(ox)))
+        oy = max(lo, min(hi, int(oy)))
         transform = int(transform) & 0x07
 
         preserved = self.aframe_flags[idx] & 0x38
@@ -1438,14 +1535,15 @@ class BSprite:
         if count >= 255:
             raise ValueError("A single animation cannot exceed 255 anim-frames.")
 
+        lo, hi = self._aframe_offset_limits()
         insert_pos = self.anim_aframe_start[anim_idx] + count
         frame_id = max(0, min(1023, int(frame_id)))
         flags = ((frame_id >> 2) & 0xC0) | (int(transform) & 0x07)
 
         self.aframe_id.insert(insert_pos, frame_id & 0xFF)
         self.aframe_dur.insert(insert_pos, max(0, min(255, int(dur))))
-        self.aframe_ox.insert(insert_pos, max(-128, min(127, int(ox))))
-        self.aframe_oy.insert(insert_pos, max(-128, min(127, int(oy))))
+        self.aframe_ox.insert(insert_pos, max(lo, min(hi, int(ox))))
+        self.aframe_oy.insert(insert_pos, max(lo, min(hi, int(oy))))
         self.aframe_flags.insert(insert_pos, flags)
         self.anim_aframe_count[anim_idx] = count + 1
         self._rebuild_anim_starts()
@@ -1579,7 +1677,7 @@ class BrickTilesetResolver:
     ) -> None:
         self._si_entries = si_entries
         self._si1_entries = si1_entries
-        self._si_sprites: dict[tuple[str, int], BSprite] = {}
+        self._si_sprites: dict[tuple[str, int], BSprite | None] = {}
 
         base_sprite = self.get_si_sprite(SI_BRICK_TILESET_ENTRY)
         if base_sprite is None:
@@ -1605,9 +1703,43 @@ class BrickTilesetResolver:
             elif tag == 6 and len(vals) >= 5:
                 self.world_configs.append(vals)
 
+        self.si_overlay_base, self.si_switch_entry = self._detect_si_overlay_layout()
         self._patch_lookup: dict[int, tuple[int, int]] = {}
         self._build_patch_lookup()
         self._render_cache: dict[tuple[int, int, int, int], BrickSpriteRender] = {}
+
+    def _detect_si_overlay_layout(self) -> tuple[int, int]:
+        """Auto-detect /si overlay base & switch index: (20, 29) standard vs (18, 27) in n6260s."""
+        if self._si1_entries is not None:
+            return (20, SI_SWITCH_ENTRY)
+
+        ov_offsets = sorted({vals[8] for vals in self.brick_defs.values() if len(vals) > 8 and vals[8] >= 0})
+        if not ov_offsets:
+            return (18, 27) if self.tile_px == 13 else (20, SI_SWITCH_ENTRY)
+
+        def _is_bsprite_slot(idx: int) -> bool:
+            return 0 <= idx < len(self._si_entries) and bool(self._si_entries[idx]) and is_valid_bsprite(self._si_entries[idx])
+
+        def _score(base: int, sw: int) -> int:
+            return sum(1 for ov in ov_offsets if _is_bsprite_slot(base + ov)) + (1 if _is_bsprite_slot(sw) else 0)
+
+        std_score = _score(20, SI_SWITCH_ENTRY)
+        n6260_score = _score(18, 27)
+        if n6260_score > std_score or (n6260_score == std_score and self.tile_px == 13):
+            return (18, 27)
+        return (20, SI_SWITCH_ENTRY)
+
+    def resolve_overlay_source(self, overlay_offset: int) -> tuple[str, int]:
+        return self.resolve_si_source(self.si_overlay_base + overlay_offset)
+
+    def resolve_switch_source(self) -> tuple[str, int]:
+        return self.resolve_si_source(self.si_switch_entry)
+
+    def get_overlay_sprite(self, overlay_offset: int) -> BSprite | None:
+        return self.get_si_sprite(self.si_overlay_base + overlay_offset)
+
+    def get_switch_sprite(self) -> BSprite | None:
+        return self.get_si_sprite(self.si_switch_entry)
 
     def resolve_si_source(self, entry_idx: int) -> tuple[str, int]:
         """Resolve logical /si index across single /si or split /si + /si1 archives (e.g. N80)."""
@@ -1628,12 +1760,16 @@ class BrickTilesetResolver:
         if entries is not None and 0 <= local_idx < len(entries) and entries[local_idx]:
             raw = entries[local_idx]
             try:
-                sp = BSprite(raw)
+                sp = BSprite(raw, strict=(entry_idx != SI_BRICK_TILESET_ENTRY))
             except Exception as exc:
-                raise ValueError(
-                    f"Failed to parse /{arch_name}[{local_idx}] as BSprite "
-                    f"(size={len(raw)} bytes, head={raw[:16].hex(' ')}): {exc}"
-                ) from exc
+                if entry_idx == SI_BRICK_TILESET_ENTRY:
+                    raise ValueError(
+                        f"Failed to parse /{arch_name}[{local_idx}] as BSprite "
+                        f"(size={len(raw)} bytes, head={raw[:16].hex(' ')}): {exc}"
+                    ) from exc
+                # Non-BSprite entry (e.g. an alpha map hit by a shifted overlay index in this build)
+                self._si_sprites[key] = None
+                return None
             alpha_idx = detect_alpha_map_index(arch_name, entries, local_idx, sp)
             if alpha_idx is not None:
                 sp.set_alpha_map(entries[alpha_idx])
@@ -1955,14 +2091,14 @@ class BrickTilesetResolver:
                             add_base_tile(n7 + dx, n8 + dy, cx * tp, cy * tp)
 
             if behavior == 19:
-                sw_sp = self.get_si_sprite(SI_SWITCH_ENTRY)
+                sw_sp = self.get_switch_sprite()
                 if sw_sp is not None:
                     for k in range(span_w):
                         f_id = 0 if k == 0 else (2 if k == span_w - 1 else 1)
                         parts.extend(sw_sp.collect_frame_render_parts(f_id, k * tp, 0, 0))
 
             if overlay_offset >= 0:
-                ov_sp = self.get_si_sprite(20 + overlay_offset)
+                ov_sp = self.get_overlay_sprite(overlay_offset)
                 if ov_sp is not None:
                     is_centered = behavior in (12, 13, 14, 20)
                     anim_id = 0 if is_centered else overlay_anim

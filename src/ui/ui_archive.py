@@ -108,6 +108,13 @@ def describe_archive_entry(
         suffix = f" (+alpha[{pairs[idx]:02d}])" if idx in pairs else ""
         return f"UI / Core Sprite #{idx:02d}{suffix}"
 
+    if logical == "df":
+        suffix = f" (+alpha[{pairs[idx]:02d}])" if idx in pairs else ""
+        return f"Font BSprite #{idx:02d}{suffix}"
+
+    if logical == "d2":
+        return f"Animated UI Sprite #{idx:02d}"
+
     if logical == "si":
         base = SI_ENTRY_LABELS.get(idx, f"In-Game Sprite #{idx:02d}")
         if idx in pairs:
@@ -117,8 +124,8 @@ def describe_archive_entry(
     if logical in ("si1", "si2"):
         return f"In-Game Split Sprite ({logical}) #{idx:02d}"
 
-    if logical in ("sm", "sm1", "sb"):
-        kind = "Boss Sprite" if logical == "sb" else "Menu Sprite"
+    if logical in ("sm", "sm1", "smap1", "smap2", "sb"):
+        kind = "Boss Sprite" if logical == "sb" else ("World Map Sprite" if logical.startswith("smap") else "Menu Sprite")
         suffix = f" (+alpha[{pairs[idx]:02d}])" if idx in pairs else ""
         return f"{kind} #{idx:02d}{suffix}"
 

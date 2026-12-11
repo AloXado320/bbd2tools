@@ -71,7 +71,7 @@ POWERUP_NAMES: dict[int, str] = {
 
 @dataclass
 class LevelArchiveModel:
-    """In-memory representation of a complete /l archive (supports standard 91-entry and N80 83-entry layouts)."""
+    """In-memory representation of a complete /l archive (91-entry, 83-entry, and SGHE250i Lite layouts)."""
     brick_attributes: list[dict[str, int]]
     brick_properties: list[dict[str, Any]]
     levels: list[dict[str, Any]]
@@ -80,6 +80,7 @@ class LevelArchiveModel:
     extra_modes: dict[int, dict[str, Any]] = field(default_factory=dict)
     raw_entries: list[bytes] = field(default_factory=list)
     tile_px: int = 10
+    campaign_start: int = CAMPAIGN_START_INDEX
     tileset_index: int = TILESET_MAP_INDEX
     subgrid_start: int = MOVING_SUBGRID_START
     extra_mode_start: int = MOVING_SUBGRID_END
@@ -91,8 +92,30 @@ def _is_plain_grid_entry(raw: bytes) -> bool:
 
 
 def detect_l_archive_layout(entries: list[bytes]) -> dict[str, int]:
-    """Auto-detect /l entry indices (standard 91-entry vs low-memory N80 83-entry builds)."""
+    """Auto-detect /l entry indices (standard 91-entry, N80 83-entry, and SGHE250i Lite layouts)."""
     n = len(entries)
+
+    # Lite 128x160 layout (e.g. sghe250i): /l[2] is a tag-11 config table, levels start at /l[13], tileset at /l[80]
+    if (
+        n > 80
+        and len(entries[2]) >= 2
+        and entries[2][0] == 11
+        and entries[2][1] <= 8
+        and len(entries[80]) >= 4
+        and entries[80][0] > 0
+        and entries[80][1] > 0
+        and len(entries[80]) >= 4 + entries[80][0] * entries[80][1]
+    ):
+        return {
+            "campaign_start": 13,
+            "campaign_end": 80,
+            "tileset_index": 80,
+            "subgrid_start": 81,
+            "subgrid_end": 81,
+            "extra_mode_start": n,
+            "stages_per_world": 7,
+        }
+
     cand_tileset = n - 24  # 1 tileset + 19 moving sub-grids + 4 extra modes = 24 tail entries
 
     if cand_tileset >= 10 and _is_plain_grid_entry(entries[cand_tileset]):
@@ -111,6 +134,7 @@ def detect_l_archive_layout(entries: list[bytes]) -> dict[str, int]:
     subgrid_start = tileset_idx + 1
     extra_mode_start = tileset_idx + 20
     return {
+        "campaign_start": CAMPAIGN_START_INDEX,
         "campaign_end": campaign_end,
         "tileset_index": tileset_idx,
         "subgrid_start": subgrid_start,
@@ -436,10 +460,11 @@ def encode_event_stream(events: list[dict[str, Any]], tile_px: int = 10) -> byte
 def detect_tile_px_from_l_entries(entries: list[bytes]) -> int:
     """Fallback heuristic to detect tile_px (7, 10, 15, or 20) from /l event streams when /si is unavailable."""
     layout = detect_l_archive_layout(entries)
+    campaign_start = layout.get("campaign_start", CAMPAIGN_START_INDEX)
     item_coords: list[int] = []
     all_coords: list[int] = []
 
-    for idx in range(CAMPAIGN_START_INDEX, min(len(entries), layout["campaign_end"])):
+    for idx in range(campaign_start, min(len(entries), layout["campaign_end"])):
         raw = entries[idx]
         if len(raw) < 4:
             continue
@@ -488,6 +513,8 @@ def detect_tile_px_from_l_entries(entries: list[bytes]) -> int:
         return 7
     if sample and all(c % 5 == 0 for c in sample) and not all(c % 10 == 0 for c in sample):
         return 5
+    if sample and all(c % 4 == 0 for c in sample) and not all(c % 10 == 0 for c in sample):
+        return 4
     return 10
 
 
@@ -677,27 +704,33 @@ def decode_levels_bytes(raw_l_archive: bytes, tile_px: int | None = None) -> Lev
         raise ValueError(f"Expected at least 26 entries in /l archive, got {len(entries)}.")
 
     layout = detect_l_archive_layout(entries)
+    campaign_start = layout.get("campaign_start", CAMPAIGN_START_INDEX)
     resolved_tile_px = tile_px if tile_px is not None else detect_tile_px_from_l_entries(entries)
 
     brick_attrs = decode_brick_attributes(entries[0]) if entries[0] else []
     brick_props = decode_brick_properties(entries[1]) if entries[1] else []
 
     levels: list[dict[str, Any]] = []
-    for entry_idx in range(CAMPAIGN_START_INDEX, min(len(entries), layout["campaign_end"])):
+    for entry_idx in range(campaign_start, min(len(entries), layout["campaign_end"])):
         raw = entries[entry_idx]
         if not raw:
             # Low-memory builds (e.g. N80) leave cut worlds as 0-byte placeholders; preserve on save
             continue
-        lvl_idx = entry_idx - CAMPAIGN_START_INDEX
-        levels.append(
-            decode_campaign_level(
-                raw,
-                lvl_idx,
-                tile_px=resolved_tile_px,
-                stages_per_world=layout["stages_per_world"],
-                archive_index=entry_idx,
+        lvl_idx = entry_idx - campaign_start
+        try:
+            levels.append(
+                decode_campaign_level(
+                    raw,
+                    lvl_idx,
+                    tile_px=resolved_tile_px,
+                    stages_per_world=layout["stages_per_world"],
+                    archive_index=entry_idx,
+                )
             )
-        )
+        except ValueError:
+            if campaign_start != CAMPAIGN_START_INDEX:
+                continue
+            raise
 
     tileset_idx = layout["tileset_index"]
     tileset_map = None
@@ -746,6 +779,7 @@ def decode_levels_bytes(raw_l_archive: bytes, tile_px: int | None = None) -> Lev
         extra_modes=extra_modes,
         raw_entries=list(entries),
         tile_px=resolved_tile_px,
+        campaign_start=campaign_start,
         tileset_index=tileset_idx,
         subgrid_start=subgrid_start,
         extra_mode_start=extra_start,
@@ -761,7 +795,7 @@ def encode_levels_bytes(model: LevelArchiveModel) -> bytes:
     payloads[1] = encode_brick_properties(model.brick_properties)
 
     for lvl_data in model.levels:
-        entry_idx = int(lvl_data.get("archive_index", CAMPAIGN_START_INDEX + int(lvl_data["level_index"])))
+        entry_idx = int(lvl_data.get("archive_index", model.campaign_start + int(lvl_data["level_index"])))
         if 0 <= entry_idx < len(payloads):
             payloads[entry_idx] = encode_campaign_level(lvl_data, tile_px=tp)
 
@@ -787,7 +821,7 @@ def decode_levels_archive(l_archive_path: str, output_dir: str) -> None:
     os.makedirs(output_dir, exist_ok=True)
     manifest_entries: list[dict[str, Any]] = []
     levels_by_entry = {
-        int(lvl.get("archive_index", CAMPAIGN_START_INDEX + int(lvl["level_index"]))): lvl
+        int(lvl.get("archive_index", model.campaign_start + int(lvl["level_index"]))): lvl
         for lvl in model.levels
     }
 

@@ -273,6 +273,16 @@ class MainWindow(QtWidgets.QMainWindow):
     def _reload_level_tabs(self) -> None:
         self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
         self.subgrid_tab.load_data(self.level_model, self.tileset_resolver)
+        subgrid_idx = self.tabs.indexOf(self.subgrid_tab)
+        if subgrid_idx >= 0:
+            has_subgrids = bool(self.level_model and self.level_model.moving_subgrids)
+            self.tabs.setTabEnabled(subgrid_idx, has_subgrids)
+            self.tabs.setTabToolTip(
+                subgrid_idx,
+                "" if has_subgrids else "This JAR version does not contain moving sub-grids.",
+            )
+            if not has_subgrids and self.tabs.currentIndex() == subgrid_idx:
+                self.tabs.setCurrentWidget(self.level_tab)
         self.blocks_tab.load_data(self.level_model, self.tileset_resolver, self._si_entries_ref())
         self._update_undo_redo_actions()
 

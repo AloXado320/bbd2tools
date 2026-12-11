@@ -433,7 +433,12 @@ class LevelCanvasWidget(QtWidgets.QWidget):
             crop_w = min(bg_w, width * self.tile_px)
             crop_h = min(bg_h, height * self.tile_px)
             crop_x = max(0, (bg_w - crop_w) // 2)
-            crop_y = 11 if (self.tile_px == 5 and bg_h >= crop_h + 11) else (1 if bg_h > crop_h else 0)
+            if self.tile_px == 5 and bg_h >= 155:
+                crop_y = 21
+            elif self.tile_px == 5 and bg_h >= crop_h + 11:
+                crop_y = 11
+            else:
+                crop_y = 1 if bg_h > crop_h else 0
             if crop_w > 0 and crop_h > 0:
                 painter.drawPixmap(0, 0, target_w, target_h, self.bg_pixmap, crop_x, crop_y, crop_w, crop_h)
 

@@ -9,7 +9,7 @@ from Qt import QtCore, QtGui, QtWidgets
 from src.sprite_loader import BSprite, detect_alpha_map_index, is_valid_bsprite
 
 
-FONT_GLYPH_MAP_CANDIDATES = (15, 14)
+FONT_GLYPH_MAP_CANDIDATES = (15, 14, 12)
 PRIMARY_FONT_ENTRIES = (1, 2, 3)
 
 

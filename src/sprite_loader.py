@@ -1779,17 +1779,20 @@ class BrickTilesetResolver:
         """Auto-detect /si overlay base & switch index across single-/si builds:
         - (20, 29): standard (s40v3a, s8000, vivaz, n82)
         - (21, 30): 7px single-/si builds (k750i, u8360; shifted +1)
+        - (17, 26): 5px Lite builds without alpha maps (sghe250i; shifted -3)
         - (18, 27): 13px builds (n6260s; shifted -2)
         """
         if self._si1_entries is not None:
             return (20, SI_SWITCH_ENTRY)
 
         if self.tile_px == 13:
-            candidates = ((18, 27), (20, 29), (21, 30))
+            candidates = ((18, 27), (20, 29), (21, 30), (17, 26))
         elif self.tile_px == 7:
-            candidates = ((21, 30), (20, 29), (18, 27))
+            candidates = ((21, 30), (20, 29), (18, 27), (17, 26))
+        elif self.tile_px == 5:
+            candidates = ((20, 29), (19, 27), (17, 26), (18, 27), (21, 30))
         else:
-            candidates = ((20, 29), (21, 30), (18, 27))
+            candidates = ((20, 29), (21, 30), (18, 27), (17, 26))
 
         ov_offsets = sorted({vals[8] for vals in self.brick_defs.values() if len(vals) > 8 and vals[8] >= 0})
         if not ov_offsets:

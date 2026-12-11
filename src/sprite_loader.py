@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import lzma
 import os
 import struct
 import sys
@@ -34,7 +35,8 @@ SI_BRICK_TILESET_ENTRY = 8   # Base brick tileset
 SI_FALLING_BLOCK_ENTRY = 12  # Falling / crushing blocks (t == 12)
 SI_SWITCH_ENTRY = 29         # Switch bricks (behavior == 19)
 
-VALID_PAL_FORMATS = (17476, 25861)
+VALID_PALETTE_FORMATS = (17476, 25861)  # 0x4444 (ARGB4444), 0x6505 (RGB565)
+LZMA_N82_MAGIC = b"\x5d\x00\x80\x00\x00"
 VALID_DATA_FORMATS = (25840, 10225, 22258, 5632, 1024, 512, 22018)
 
 # Known (sprite_entry -> alpha_entry) pairs across s40v3a, s8000, vivaz & n6260s builds
@@ -97,8 +99,37 @@ def _read_u32(buf: bytes, pos: int) -> tuple[int, int]:
     return struct.unpack_from("<I", buf, pos)[0], pos + 4
 
 
+def is_lzma_blob(raw: bytes) -> bool:
+    """Detect Nokia N82 LZMA Alone entries (5-byte magic + 8-byte size + LZMA1 stream)."""
+    return len(raw) > 13 and raw[:5] == LZMA_N82_MAGIC
+
+
+def decompress_lzma_blob(raw: bytes) -> bytes:
+    """Decompress an N82 LZMA Alone entry matching d_n82.java."""
+    dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+    return dec.decompress(raw)
+
+
+def compress_lzma_blob(raw: bytes, prefix: bytes = LZMA_N82_MAGIC) -> bytes:
+    """Re-compress into exact N82 LZMA Alone format with explicit uncompressed size."""
+    hdr = prefix[:5] if len(prefix) >= 5 else LZMA_N82_MAGIC
+    props = hdr[0]
+    pb = props // 45
+    rem = props % 45
+    lp = rem // 9
+    lc = rem % 9
+    dict_size = max(4096, struct.unpack_from("<I", hdr, 1)[0])
+    filters = [{"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb, "dict_size": dict_size}]
+    payload = lzma.compress(raw, format=lzma.FORMAT_RAW, filters=filters)
+    return hdr + struct.pack("<Q", len(raw)) + payload
+
 def is_valid_bsprite(raw: bytes) -> bool:
-    """Return True if a raw archive entry parses cleanly as a Gameloft BSprite (8-bit or 16-bit fmod offsets)."""
+    """Quick structural check to distinguish real BSprite entries from alpha maps or raw tables."""
+    if is_lzma_blob(raw):
+        try:
+            raw = decompress_lzma_blob(raw)
+        except Exception:
+            return False
     if len(raw) < 16 or raw[0] not in (0, 1):
         return False
     try:
@@ -173,6 +204,8 @@ class BSprite:
         self.aframe_offset_bytes: int = 1  # 1 = int8, 2 = int16 (n6260s)
         self.alpha_8bit: bool = False    # False = 4-bit nibble * 17, True = full 8-bit alpha
         self.alpha_packed_4bit: bool = False  # True when alpha_map packs 2 pixels per byte (n6260s)
+        self.lzma_compressed: bool = False
+        self._lzma_prefix: bytes = LZMA_N82_MAGIC
         self.num_modules: int = 0
         self.mod_x: list[int] = []
         self.mod_y: list[int] = []
@@ -220,7 +253,13 @@ class BSprite:
         self._module_cache: dict[tuple[int, int], QImage] = {}
         self._frame_cache: dict[tuple[int, int, int, bool], QImage] = {}
 
-        self._parse_auto(raw, strict=strict)
+        data = raw
+        if is_lzma_blob(raw):
+            data = decompress_lzma_blob(raw)
+            self.lzma_compressed = True
+            self._lzma_prefix = raw[:5]
+
+        self._parse_auto(data, strict=strict)
         if alpha_map is not None:
             self.set_alpha_map(alpha_map)
 
@@ -414,7 +453,7 @@ class BSprite:
             if pos + 4 > n:
                 raise ValueError("Truncated indexed palette header.")
             self.pal_format, pos = _read_u16(buf, pos)
-            if self.pal_format not in VALID_PAL_FORMATS:
+            if self.pal_format not in VALID_PALETTE_FORMATS:
                 raise ValueError(f"Unsupported palette format: {self.pal_format}")
             self.num_palettes = buf[pos]
             pos += 1
@@ -704,8 +743,9 @@ class BSprite:
             off_tag = ""
         alpha_bits = "4-bit packed" if self.alpha_packed_4bit else ("8-bit" if self.alpha_8bit else "4-bit")
         alpha_tag = f" + {alpha_bits} AlphaMap" if self.alpha_map is not None else ""
+        lzma_tag = " [LZMA]" if self.lzma_compressed else ""
         if (self.flags & 0x20000000) != 0:
-            return f"PNG Atlas ({self.num_palettes} pal x {self.colors_per_palette} col){off_tag}{alpha_tag}"
+            return f"PNG Atlas ({self.num_palettes} pal x {self.colors_per_palette} col){off_tag}{alpha_tag}{lzma_tag}"
         pal_name = {17476: "ARGB4444", 25861: "RGB565"}.get(self.pal_format, f"Pal:{self.pal_format}")
         fmt_name = {
             25840: "BitRLE",
@@ -716,7 +756,7 @@ class BSprite:
             512: "1-bit",
             22018: "Raw8",
         }.get(self.data_format, str(self.data_format))
-        return f"{pal_name} / {fmt_name} ({self.num_palettes} pal x {self.colors_per_palette} col){off_tag}{alpha_tag}"
+        return f"{fmt_name} / {pal_name} ({self.num_palettes} pal x {self.colors_per_palette} col){off_tag}{alpha_tag}{lzma_tag}"
 
     def clear_caches(self) -> None:
         self._module_cache.clear()
@@ -1079,7 +1119,10 @@ class BSprite:
                 out.extend(trns_crc)
 
         out.extend(self.trailing_bytes)
-        return bytes(out)
+        raw_out = bytes(out)
+        if self.lzma_compressed:
+            return compress_lzma_blob(raw_out, self._lzma_prefix)
+        return raw_out
 
     def _decode_indices(self, chunk: bytes, pixel_count: int) -> list[int]:
         out: list[int] = []

@@ -1884,7 +1884,6 @@ class BrickTilesetResolver:
             return self._render_cache[key]
 
         tp = self.tile_px
-        half = tp // 2
         empty_res = BrickSpriteRender(QPixmap(), 0, 0, span_w * tp, span_h * tp)
         attr = self.attrs_by_id.get(tile_id)
         if not attr:
@@ -1902,7 +1901,9 @@ class BrickTilesetResolver:
         if brick_t == 13:
             bumper_sp = self.get_si_sprite(SI_BUMPER_ENTRY)
             if bumper_sp is not None:
-                parts.extend(bumper_sp.collect_frame_render_parts(0, (span_w * half) - tp, (span_h * half) - tp, 0))
+                parts.extend(
+                    bumper_sp.collect_frame_render_parts(0, ((span_w * tp) // 2) - tp, ((span_h * tp) // 2) - tp, 0)
+                )
 
         elif brick_t == 12:
             fall_sp = self.get_si_sprite(SI_FALLING_BLOCK_ENTRY)
@@ -1950,8 +1951,8 @@ class BrickTilesetResolver:
                 if ov_sp is not None:
                     is_centered = behavior in (12, 13, 14, 20)
                     anim_id = 0 if is_centered else overlay_anim
-                    ox = (span_w * half) if is_centered else 0
-                    oy = (span_h * half) if is_centered else 0
+                    ox = ((span_w * tp) // 2) if is_centered else 0
+                    oy = ((span_h * tp) // 2) if is_centered else 0
                     parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, 0))
 
         if not parts:

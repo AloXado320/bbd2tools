@@ -760,7 +760,6 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             return QtGui.QImage(), (0, 0)
 
         tp = self._tile_px()
-        half = tp // 2
         brick_t = bdef[3] if len(bdef) > 3 else -1
         behavior = bdef[5] if len(bdef) > 5 else -1
         overlay_offset = bdef[8] if len(bdef) > 8 else -1
@@ -771,7 +770,7 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         if brick_t == 13:
             sp = self._resolver.get_si_sprite(SI_BUMPER_ENTRY)
             if sp is not None:
-                parts.extend(sp.collect_frame_render_parts(0, (pw * half) - tp, (ph * half) - tp, 0))
+                parts.extend(sp.collect_frame_render_parts(0, ((pw * tp) // 2) - tp, ((ph * tp) // 2) - tp, 0))
         elif brick_t == 12:
             sp = self._resolver.get_si_sprite(SI_FALLING_BLOCK_ENTRY)
             if sp is not None:
@@ -788,8 +787,8 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
                 if ov_sp is not None:
                     is_centered = behavior in (12, 13, 14, 20)
                     anim_id = 0 if is_centered else overlay_anim
-                    ox = (pw * half) if is_centered else 0
-                    oy = (ph * half) if is_centered else 0
+                    ox = ((pw * tp) // 2) if is_centered else 0
+                    oy = ((ph * tp) // 2) if is_centered else 0
                     parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, 0))
 
         if not parts:

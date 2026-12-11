@@ -438,6 +438,8 @@ def detect_tile_px_from_l_entries(entries: list[bytes]) -> int:
 
     if all_coords and max(all_coords) > 250 and (not item_coords or all(c % 20 == 0 for c in item_coords[:40])):
         return 20
+    if item_coords and all(c % 15 == 0 for c in item_coords[:40]) and not all(c % 10 == 0 for c in item_coords[:40]):
+        return 15
     return 10
 
 

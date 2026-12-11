@@ -83,7 +83,7 @@ def describe_archive_entry(archive_name: str, idx: int, blob: bytes, ext: str) -
         return f"Extra Level Data #{idx:02d}"
 
     if logical == "s":
-        return "UTF-8 String Pool" if idx == 0 else "UTF-8 String Offset Table"
+        return f"String Data / Offset Table #{idx:02d}"
 
     # Check paired alpha maps across sprite archives (d1, si, sm, sb)
     pairs = KNOWN_ALPHA_PAIRS.get(logical, {})

@@ -27,6 +27,8 @@ def describe_root_png(jar_path: str) -> str:
         return "World Map Background"
     if low == "sp":
         return "Title / Splash Screen"
+    if low == "lg":
+        return "Gameloft Logo"
     if "icon" in low:
         return "MIDlet App Icon"
     return "Standalone PNG"

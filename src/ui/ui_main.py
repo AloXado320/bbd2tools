@@ -9,7 +9,7 @@ from parser import read_archive_bytes, write_archive_bytes
 from src.jar_io import JarSession
 from src.level_codec import LevelArchiveModel, decode_levels_bytes, encode_levels_bytes
 from src.sprite_loader import BrickTilesetResolver, detect_tile_px_from_si
-from src.string_codec import decode_string_archive_bytes, encode_string_archive_bytes
+from src.string_codec import decode_string_archive_model, encode_string_archive_model
 from src.ui.ui_archive import ArchiveManagerTab
 from src.ui.ui_font import FontGlyphMapDialog
 from src.ui.ui_images import RootImagesTab
@@ -291,8 +291,7 @@ class MainWindow(QtWidgets.QMainWindow):
             elif logical == "d1" and self.font_dialog is not None and self.font_dialog.isVisible():
                 self.font_dialog.load_archives(self.archive_tab.archive_buffers)
         elif logical == "s":
-            strings, has_idx = decode_string_archive_bytes(write_archive_bytes(payloads))
-            self.string_tab.load_strings(strings, has_idx)
+            self.string_tab.load_model(decode_string_archive_model(write_archive_bytes(payloads)))
 
     def action_open_jar(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -336,10 +335,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
             if session.resolve_name("s") is not None:
                 stage = "Decoding strings archive '/s'"
-                strings, has_idx = decode_string_archive_bytes(session.read_file("s"))
-                self.string_tab.load_strings(strings, has_idx)
+                self.string_tab.load_model(decode_string_archive_model(session.read_file("s")))
             else:
-                self.string_tab.load_strings([], False)
+                self.string_tab.load_strings(None)
 
             self.dirty = False
             self.setWindowTitle(f"bbd2tools - {os.path.basename(path)}")
@@ -378,13 +376,10 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.level_model is not None and self.jar_session.resolve_name("l") is not None:
                 self.jar_session.write_file("l", encode_levels_bytes(self.level_model))
 
-            if self.string_tab.strings_list and self.jar_session.resolve_name("s") is not None:
+            if self.string_tab.string_model is not None and self.jar_session.resolve_name("s") is not None:
                 self.jar_session.write_file(
                     "s",
-                    encode_string_archive_bytes(
-                        self.string_tab.strings_list,
-                        include_index_table=self.string_tab.has_index_table,
-                    ),
+                    encode_string_archive_model(self.string_tab.string_model),
                 )
 
             stripped = self.jar_session.save_jar(out_path, strip_signatures=True)

@@ -432,11 +432,10 @@ class LevelCanvasWidget(QtWidgets.QWidget):
             bg_h = self.bg_pixmap.height()
             crop_w = min(bg_w, width * self.tile_px)
             crop_h = min(bg_h, height * self.tile_px)
-            if self.tile_px == 4 and bg_w >= crop_w + 7:
-                crop_x = 7
-            else:
-                crop_x = max(0, (bg_w - crop_w) // 2)
-            if self.tile_px == 4 and bg_h >= crop_h + 3:
+            crop_x = max(0, (bg_w - crop_w) // 2)
+            if self.tile_px == 4 and bg_h >= 120:
+                crop_y = 15
+            elif self.tile_px == 4 and bg_h >= crop_h + 3:
                 crop_y = 3
             elif self.tile_px == 5 and bg_h >= 155:
                 crop_y = 21

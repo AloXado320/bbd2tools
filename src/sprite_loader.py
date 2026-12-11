@@ -1812,13 +1812,20 @@ class BrickTilesetResolver:
         self.brick_rules: dict[tuple[int, int], tuple[int, int]] = {}
         self.world_configs: list[list[int]] = []
 
-        tag2_lens = [
-            len(rec.get("values", []))
+        tag2_rows = [
+            [int(v) for v in rec.get("values", [])]
             for rec in brick_properties
-            if int(rec.get("tag", -1)) == 2
+            if int(rec.get("tag", -1)) == 2 and len(rec.get("values", [])) >= 7
         ]
-        max_tag2_len = max(tag2_lens, default=0)
-        self.compact_brick_defs: bool = (self.tile_px == 4) or (0 < max_tag2_len <= 12)
+        max_tag2_len = max((len(r) for r in tag2_rows), default=0)
+        if tag2_rows:
+            col5_is_behavior = any(r[5] < 0 or r[5] > 6 for r in tag2_rows)
+            col56_are_dims = all(0 <= r[5] <= 6 and 0 <= r[6] <= 6 for r in tag2_rows)
+            col4_is_behavior = any(r[4] < 0 or r[4] > 6 for r in tag2_rows)
+            self.compact_brick_defs = (not col5_is_behavior) and col56_are_dims and (col4_is_behavior or max_tag2_len <= 12)
+        else:
+            self.compact_brick_defs = False
+
         self._rule_w_idx: int = 5 if self.compact_brick_defs else 6
         self._rule_h_idx: int = 6 if self.compact_brick_defs else 7
         self._overlay_offset_idx: int = 7 if self.compact_brick_defs else 8

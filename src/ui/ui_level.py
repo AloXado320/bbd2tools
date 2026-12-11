@@ -807,6 +807,10 @@ class LevelEditorTab(QtWidgets.QWidget):
             max_subgrid_idx=self._max_subgrid_index(),
             tile_px=tp,
             subgrid_base=sg_base,
+            board_size=(int(lvl["width"]), int(lvl["height"])),
+            subgrids=self._level_model.moving_subgrids if self._level_model else None,
+            resolver=self._resolver,
+            world_idx=max(0, int(lvl["world"]) - 1),
             parent=self,
         )
         res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
@@ -844,6 +848,10 @@ class LevelEditorTab(QtWidgets.QWidget):
             max_subgrid_idx=self._max_subgrid_index(),
             tile_px=tp,
             subgrid_base=sg_base,
+            board_size=(int(lvl["width"]), int(lvl["height"])),
+            subgrids=self._level_model.moving_subgrids if self._level_model else None,
+            resolver=self._resolver,
+            world_idx=max(0, int(lvl["world"]) - 1),
             parent=self,
         )
         res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()

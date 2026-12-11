@@ -3,86 +3,132 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from Qt import QtWidgets
+from Qt import QtCore, QtWidgets
 
 from src.level_codec import POWERUP_NAMES
+from src.ui.moving_preview import MovingGroupPreviewWidget
 
 
-EVENT_TYPES = (
-    "powerup",
-    "star",
-    "moving_group",
-    "waypoint_path",
-    "control_marker",
-    "boss_spawn",
-    "minigame_config",
-    "rush_config",
-    "speed_config",
-    "raw_tail",
-)
+EVENT_TYPES: list[tuple[str, str]] = [
+    ("powerup", "Power-Up Drop (opcode 20)"),
+    ("star", "Secret Star / Gift (opcode 21)"),
+    ("moving_group", "Moving Brick Group (opcode 22)"),
+    ("boss_spawn", "Boss Spawn (opcode 30)"),
+    ("minigame_config", "Minigame Config (opcode 31)"),
+    ("rush_config", "Brick Rush Config (opcode 32)"),
+    ("speed_config", "Speed Config (opcode 33)"),
+    ("waypoint_path", "Waypoint Path (opcode 8)"),
+    ("control_marker", "Control Marker (opcode 1)"),
+    ("raw_tail", "Raw Tail Bytes"),
+]
 
-MOVING_MODES: tuple[tuple[int, str], ...] = (
-    (0, "0 - Vertical Column / Pendulum"),
-    (1, "1 - Horizontal Interactive Wave"),
-    (2, "2 - Circular Wheel"),
-    (4, "4 - Synced Circular Wheels"),
-)
+MOVING_MODES: list[tuple[int, str]] = [
+    (0, "0 - Vertical Conveyor"),
+    (1, "1 - Horizontal Conveyor"),
+    (2, "2 - Circular Orbit"),
+    (4, "4 - Circular Orbit (Alt)"),
+]
 
 
 def _u16_to_s16(val: int) -> int:
-    val &= 0xFFFF
-    return val - 65536 if val >= 32768 else val
+    v = int(val) & 0xFFFF
+    return v - 65536 if v >= 32768 else v
 
 
 def _s16_to_u16(val: int) -> int:
-    return val & 0xFFFF
+    return int(val) & 0xFFFF
 
 
-def default_event_for_type(ev_type: str) -> dict[str, Any]:
-    """Build a valid default event dictionary for creating new level events."""
+def default_event_for_type(ev_type: str, tile_px: int = 10) -> dict[str, Any]:
+    tp = max(1, int(tile_px))
     if ev_type == "powerup":
-        return {"type": "powerup", "opcode": 20, "x": 11, "y": 5, "raw_x": 110, "raw_y": 50, "item_id": 6, "unk1": 7, "unk2": 0}
+        return {
+            "type": "powerup",
+            "opcode": 20,
+            "x": 0,
+            "y": 0,
+            "raw_x": 0,
+            "raw_y": 0,
+            "item_id": 6,
+            "unk1": 7,
+            "unk2": 0,
+        }
     if ev_type == "star":
-        return {"type": "star", "opcode": 21, "x": 11, "y": 5, "raw_x": 110, "raw_y": 50, "item_id": 51, "unk1": 7, "unk2": 0}
+        return {
+            "type": "star",
+            "opcode": 21,
+            "x": 0,
+            "y": 0,
+            "raw_x": 0,
+            "raw_y": 0,
+            "item_id": 51,
+            "unk1": 7,
+            "unk2": 0,
+        }
     if ev_type == "moving_group":
         return {
             "type": "moving_group",
             "opcode": 22,
-            "x": 115,
-            "y": 100,
+            "x": 11 * tp,
+            "y": 10 * tp,
             "unk1": 0,
             "unk2": 0,
-            "params": [1, 0, 10, 0, 6, 40, 0, 0, 0],
+            "params": [2, 45, 10, 0, 6, 40, 4 * tp, 0, 0],
+        }
+    if ev_type == "boss_spawn":
+        return {
+            "type": "boss_spawn",
+            "opcode": 30,
+            "x": 11 * tp,
+            "y": 5 * tp,
+            "param": 0,
+            "unk1": 0,
+            "unk_mid": [0, 0, 0],
+        }
+    if ev_type == "minigame_config":
+        return {
+            "type": "minigame_config",
+            "opcode": 31,
+            "x": 0,
+            "y": 0,
+            "unk1": 0,
+            "unk2": 0,
+            "params": [0] * 9,
+        }
+    if ev_type == "rush_config":
+        return {
+            "type": "rush_config",
+            "opcode": 32,
+            "header": [0] * 6,
+            "params": [0] * 5,
+        }
+    if ev_type == "speed_config":
+        return {
+            "type": "speed_config",
+            "opcode": 33,
+            "header": [0] * 6,
+            "params": [0] * 4,
         }
     if ev_type == "waypoint_path":
         return {
             "type": "waypoint_path",
             "opcode": 8,
-            "values": [0, 0, 30, 0, 0, 40, 0, 40, 0, 0, 0, 1],
+            "values": [0] * 12,
         }
     if ev_type == "control_marker":
-        return {"type": "control_marker", "opcode": 1, "args": [0, 0]}
-    if ev_type == "boss_spawn":
-        return {"type": "boss_spawn", "opcode": 30, "x": 115, "y": 60, "param": 3, "unk1": 0, "unk_mid": [0, 0, 0]}
-    if ev_type == "minigame_config":
         return {
-            "type": "minigame_config",
-            "opcode": 31,
-            "x": 80,
-            "y": 40,
-            "unk1": 0,
-            "unk2": 0,
-            "params": [1500, 1000, 10, 0, 30, 30, 40, 4000, 2000],
+            "type": "control_marker",
+            "opcode": 1,
+            "args": [0, 0],
         }
-    if ev_type == "rush_config":
-        return {"type": "rush_config", "opcode": 32, "header": [0] * 6, "params": [5, 800, 100, 3000, 10]}
-    if ev_type == "speed_config":
-        return {"type": "speed_config", "opcode": 33, "header": [0] * 6, "params": [1408, 64, 1024, 0]}
-    return {"type": "raw_tail", "hex": ""}
+    return {
+        "type": "raw_tail",
+        "hex": "",
+    }
 
 
 class EventEditorDialog(QtWidgets.QDialog):
-    """Modal editor dialog supporting all /l level and extra-mode event opcodes."""
+    """Modal dialog for creating or editing a single /l event entry."""
 
     def __init__(
         self,
@@ -91,438 +137,409 @@ class EventEditorDialog(QtWidgets.QDialog):
         max_subgrid_idx: int = 18,
         tile_px: int = 10,
         subgrid_base: int = 68,
+        board_size: tuple[int, int] = (23, 20),
+        subgrids: dict[int, dict[str, Any]] | None = None,
+        resolver: Any | None = None,
+        world_idx: int = 0,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Add Level Event" if is_new else "Edit Level Event")
-        self.setMinimumWidth(420)
+        self.setWindowTitle("Add Event" if is_new else "Edit Event")
+        self.setModal(True)
 
         self._is_new = is_new
-        self._max_subgrid_idx = max(0, max_subgrid_idx)
+        self._max_subgrid_idx = max(0, int(max_subgrid_idx))
         self._tile_px = max(1, int(tile_px))
         self._subgrid_base = int(subgrid_base)
-        self._event = copy.deepcopy(event_data) if event_data is not None else default_event_for_type("moving_group")
+        self._board_size = board_size
+        self._subgrids = subgrids
+        self._resolver = resolver
+        self._world_idx = int(world_idx)
+        self._page_index: dict[str, int] = {}
+        self._event = (
+            copy.deepcopy(event_data)
+            if event_data is not None
+            else default_event_for_type("moving_group", tile_px=self._tile_px)
+        )
 
-        self._load_event(self._event)
         self._build_ui()
+        self._load_event(self._event)
 
-    def _make_spin(self, low: int, high: int, val: int = 0) -> QtWidgets.QSpinBox:
-        sb = QtWidgets.QSpinBox()
-        sb.setRange(low, high)
-        sb.setValue(val)
-        return sb
+    @staticmethod
+    def _make_spin(lo: int, hi: int, val: int = 0) -> QtWidgets.QSpinBox:
+        sp = QtWidgets.QSpinBox()
+        sp.setRange(lo, hi)
+        sp.setValue(val)
+        return sp
 
     def _build_ui(self) -> None:
-        root = QtWidgets.QVBoxLayout(self)
-        root.setSpacing(8)
+        self.setMinimumWidth(680)
+        main_layout = QtWidgets.QVBoxLayout(self)
 
-        top_row = QtWidgets.QHBoxLayout()
-        top_row.addWidget(QtWidgets.QLabel("Event Type:"))
+        # Event type selector
+        type_row = QtWidgets.QHBoxLayout()
+        type_row.addWidget(QtWidgets.QLabel("Event Type:"))
         self.type_combo = QtWidgets.QComboBox()
-        for ev_type in EVENT_TYPES:
-            self.type_combo.addItem(ev_type)
+        for key, label in EVENT_TYPES:
+            self.type_combo.addItem(label, key)
         self.type_combo.setEnabled(self._is_new)
-        self.type_combo.currentTextChanged.connect(self._on_type_changed)
-        top_row.addWidget(self.type_combo, 1)
-        root.addLayout(top_row)
+        self.type_combo.currentIndexChanged.connect(self._on_type_changed)
+        type_row.addWidget(self.type_combo, 1)
+        main_layout.addLayout(type_row)
 
         self.stack = QtWidgets.QStackedWidget()
-        self._page_index: dict[str, int] = {}
+        main_layout.addWidget(self.stack, 1)
 
-        self._add_page("powerup", self._build_item_page())
-        self._page_index["star"] = self._page_index["powerup"]
-        self._add_page("moving_group", self._build_moving_group_page())
-        self._add_page("waypoint_path", self._build_waypoint_page())
-        self._add_page("control_marker", self._build_control_marker_page())
-        self._add_page("boss_spawn", self._build_boss_spawn_page())
-        self._add_page("minigame_config", self._build_minigame_page())
-        self._add_page("rush_config", self._build_rush_config_page())
-        self._add_page("speed_config", self._build_speed_config_page())
-        self._add_page("raw_tail", self._build_raw_tail_page())
-
-        root.addWidget(self.stack, 1)
-
-        buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
-        )
-        buttons.accepted.connect(self._on_accept)
-        buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
-
-    def _add_page(self, key: str, widget: QtWidgets.QWidget) -> None:
-        self._page_index[key] = self.stack.addWidget(widget)
-
-    def _build_item_page(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(page)
-
+        # --- Power-Up / Star (opcode 20 / 21) ---
+        item_page = QtWidgets.QWidget()
+        item_form = QtWidgets.QFormLayout(item_page)
         self.item_x = self._make_spin(-3276, 3276)
         self.item_y = self._make_spin(-3276, 3276)
-        self.item_id_combo = QtWidgets.QComboBox()
-        for item_id, label in sorted(POWERUP_NAMES.items()):
-            self.item_id_combo.addItem(f"{item_id} - {label}", item_id)
-        for souvenir_id in range(52, 84):
-            self.item_id_combo.addItem(f"{souvenir_id} - Souvenir #{souvenir_id - 51}", souvenir_id)
+        self.item_id = self._make_spin(1, 65536, 6)
+        self.item_preset = QtWidgets.QComboBox()
+        self.item_preset.addItem("(Custom ID)", -1)
+        for pid, pname in sorted(POWERUP_NAMES.items()):
+            self.item_preset.addItem(f"{pid:02d} - {pname}", pid)
         self.item_unk1 = self._make_spin(0, 255, 7)
         self.item_unk2 = self._make_spin(0, 255, 0)
 
-        form.addRow("Grid X (cell):", self.item_x)
-        form.addRow("Grid Y (cell):", self.item_y)
-        form.addRow("Item ID:", self.item_id_combo)
-        form.addRow("Flags (unk1):", self.item_unk1)
-        form.addRow("Aux (unk2):", self.item_unk2)
-        return page
+        self.item_preset.currentIndexChanged.connect(self._on_item_preset_changed)
+        self.item_id.valueChanged.connect(self._sync_item_preset_from_spin)
 
-    def _build_moving_group_page(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(page)
+        item_form.addRow("Tile X:", self.item_x)
+        item_form.addRow("Tile Y:", self.item_y)
+        item_form.addRow("Preset:", self.item_preset)
+        item_form.addRow("Item ID:", self.item_id)
+        item_form.addRow("Header Byte 1 (unk1):", self.item_unk1)
+        item_form.addRow("Padding Byte (unk2):", self.item_unk2)
 
+        item_idx = self.stack.addWidget(item_page)
+        self._page_index["powerup"] = item_idx
+        self._page_index["star"] = item_idx
+
+        # --- Moving Group (opcode 22) + Live Preview ---
+        mg_page = QtWidgets.QWidget()
+        mg_root = QtWidgets.QHBoxLayout(mg_page)
+        mg_root.setContentsMargins(0, 0, 0, 0)
+
+        mg_form_widget = QtWidgets.QWidget()
+        mg_form = QtWidgets.QFormLayout(mg_form_widget)
         self.mg_x = self._make_spin(0, 65535)
         self.mg_y = self._make_spin(0, 65535)
-
         self.mg_mode = QtWidgets.QComboBox()
         for code, desc in MOVING_MODES:
             self.mg_mode.addItem(desc, code)
 
+        self.mg_speed = self._make_spin(-32768, 32767)
+        self.mg_damping = self._make_spin(0, 65535)
         self.mg_subgrid = self._make_spin(0, max(32, self._max_subgrid_idx))
         self.mg_subgrid_lbl = QtWidgets.QLabel(f"/l[{self._subgrid_base}]")
-        self.mg_subgrid.valueChanged.connect(lambda v: self.mg_subgrid_lbl.setText(f"/l[{self._subgrid_base + v}]"))
+        self.mg_subgrid.valueChanged.connect(
+            lambda v: self.mg_subgrid_lbl.setText(f"/l[{self._subgrid_base + v}]")
+        )
         sub_row = QtWidgets.QHBoxLayout()
         sub_row.addWidget(self.mg_subgrid)
         sub_row.addWidget(self.mg_subgrid_lbl)
 
-        self.mg_count = self._make_spin(0, 255)
-        self.mg_speed = self._make_spin(-32768, 32767)
-        self.mg_damping = self._make_spin(0, 100)
+        self.mg_count = self._make_spin(0, 65535)
         self.mg_impulse = self._make_spin(0, 65535)
         self.mg_spacing = self._make_spin(-32768, 32767)
-        self.mg_min_rad = self._make_spin(-32768, 32767)
-        self.mg_max_rad = self._make_spin(-32768, 32767)
+        self.mg_bound1 = self._make_spin(-32768, 32767)
+        self.mg_bound2 = self._make_spin(-32768, 32767)
         self.mg_unk1 = self._make_spin(0, 255)
         self.mg_unk2 = self._make_spin(0, 255)
 
-        form.addRow("Anchor X (px, 10=1 cell):", self.mg_x)
-        form.addRow("Anchor Y (px, 10=1 cell):", self.mg_y)
-        form.addRow("Formation Mode (p[0]):", self.mg_mode)
-        form.addRow("Sub-Grid ID (p[3]):", sub_row)
-        form.addRow("Brick Count (p[4]):", self.mg_count)
-        form.addRow("Init Speed (p[1]):", self.mg_speed)
-        form.addRow("Damping % (p[2]):", self.mg_damping)
-        form.addRow("Impulse / Limit (p[5]):", self.mg_impulse)
-        form.addRow("Spacing / Radius px (p[6]):", self.mg_spacing)
-        form.addRow("Min Radius px (p[7]):", self.mg_min_rad)
-        form.addRow("Max Radius px (p[8]):", self.mg_max_rad)
+        mg_form.addRow("Anchor X (px):", self.mg_x)
+        mg_form.addRow("Anchor Y (px):", self.mg_y)
+        mg_form.addRow("Movement Mode:", self.mg_mode)
+        mg_form.addRow("Speed (signed):", self.mg_speed)
+        mg_form.addRow("Damping:", self.mg_damping)
+        mg_form.addRow("Sub-Grid Index:", sub_row)
+        mg_form.addRow("Brick Count:", self.mg_count)
+        mg_form.addRow("Hit Impulse:", self.mg_impulse)
+        mg_form.addRow("Spacing / Radius:", self.mg_spacing)
+        mg_form.addRow("Bound / Param 7:", self.mg_bound1)
+        mg_form.addRow("Bound / Param 8:", self.mg_bound2)
+        mg_form.addRow("unk1:", self.mg_unk1)
+        mg_form.addRow("unk2:", self.mg_unk2)
 
-        unk_row = QtWidgets.QHBoxLayout()
-        unk_row.addWidget(QtWidgets.QLabel("unk1:"))
-        unk_row.addWidget(self.mg_unk1)
-        unk_row.addWidget(QtWidgets.QLabel("unk2:"))
-        unk_row.addWidget(self.mg_unk2)
-        form.addRow("Header Bytes:", unk_row)
-        return page
+        self.mg_preview = MovingGroupPreviewWidget(
+            board_size=self._board_size,
+            tile_px=self._tile_px,
+            subgrids=self._subgrids,
+            resolver=self._resolver,
+            world_idx=self._world_idx,
+            parent=mg_page,
+        )
+        mg_root.addWidget(mg_form_widget, 0)
+        mg_root.addWidget(self.mg_preview, 1)
 
-    def _build_waypoint_page(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(page)
+        for spin in (
+            self.mg_x,
+            self.mg_y,
+            self.mg_speed,
+            self.mg_damping,
+            self.mg_subgrid,
+            self.mg_count,
+            self.mg_impulse,
+            self.mg_spacing,
+            self.mg_bound1,
+            self.mg_bound2,
+        ):
+            spin.valueChanged.connect(self._update_moving_preview)
+        self.mg_mode.currentIndexChanged.connect(self._update_moving_preview)
 
-        self.wp_v0 = self._make_spin(-32768, 32767)
-        self.wp_v1 = self._make_spin(-32768, 32767)
-        self.wp_speed = self._make_spin(-32768, 32767)
-        self.wp_loop = QtWidgets.QComboBox()
-        self.wp_loop.addItem("0 - Ping-Pong (0-1-2-3-2-1)", 0)
-        self.wp_loop.addItem("1 - Loop (0-1-2-3-0)", 1)
+        self._page_index["moving_group"] = self.stack.addWidget(mg_page)
 
-        self.wp_points: list[tuple[QtWidgets.QSpinBox, QtWidgets.QSpinBox]] = []
-        hdr_row = QtWidgets.QHBoxLayout()
-        hdr_row.addWidget(QtWidgets.QLabel("v[0]:"))
-        hdr_row.addWidget(self.wp_v0)
-        hdr_row.addWidget(QtWidgets.QLabel("v[1]:"))
-        hdr_row.addWidget(self.wp_v1)
-        form.addRow("Path Header:", hdr_row)
-        form.addRow("Speed px/s (v[2]):", self.wp_speed)
-
-        for idx in range(4):
-            sx = self._make_spin(-32768, 32767)
-            sy = self._make_spin(-32768, 32767)
-            self.wp_points.append((sx, sy))
-            row = QtWidgets.QHBoxLayout()
-            row.addWidget(QtWidgets.QLabel("X:"))
-            row.addWidget(sx)
-            row.addWidget(QtWidgets.QLabel("Y:"))
-            row.addWidget(sy)
-            form.addRow(f"Waypoint {idx} (px):", row)
-
-        form.addRow("Loop Mode (v[11]):", self.wp_loop)
-
-        self.wp_raw_override = QtWidgets.QLineEdit()
-        self.wp_raw_override.setPlaceholderText("Optional: non-standard length comma-separated int16 values")
-        form.addRow("Extra / Raw Override:", self.wp_raw_override)
-        return page
-
-    def _build_control_marker_page(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(page)
-        self.cm_arg0 = self._make_spin(0, 255)
-        self.cm_arg1 = self._make_spin(0, 255)
-        form.addRow("Byte 1 (arg0):", self.cm_arg0)
-        form.addRow("Byte 2 (arg1):", self.cm_arg1)
-        return page
-
-    def _build_boss_spawn_page(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(page)
-
+        # --- Boss Spawn (opcode 30) ---
+        bs_page = QtWidgets.QWidget()
+        bs_form = QtWidgets.QFormLayout(bs_page)
         self.bs_x = self._make_spin(-32768, 32767)
         self.bs_y = self._make_spin(-32768, 32767)
         self.bs_param = self._make_spin(0, 65535)
         self.bs_unk1 = self._make_spin(0, 255)
         self.bs_mid = [self._make_spin(0, 255) for _ in range(3)]
-
-        form.addRow("Spawn X (px):", self.bs_x)
-        form.addRow("Spawn Y (px):", self.bs_y)
-        form.addRow("Param (e.g. Boss 1 size):", self.bs_param)
-        form.addRow("Header unk1:", self.bs_unk1)
-
         mid_row = QtWidgets.QHBoxLayout()
-        for sb in self.bs_mid:
-            mid_row.addWidget(sb)
-        form.addRow("Mid Bytes [0..2]:", mid_row)
-        return page
+        for sp in self.bs_mid:
+            mid_row.addWidget(sp)
+        bs_form.addRow("X (px):", self.bs_x)
+        bs_form.addRow("Y (px):", self.bs_y)
+        bs_form.addRow("Param:", self.bs_param)
+        bs_form.addRow("unk1:", self.bs_unk1)
+        bs_form.addRow("unk_mid (3B):", mid_row)
+        self._page_index["boss_spawn"] = self.stack.addWidget(bs_page)
 
-    def _build_minigame_page(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(page)
-
+        # --- Minigame Config (opcode 31) ---
+        mc_page = QtWidgets.QWidget()
+        mc_form = QtWidgets.QFormLayout(mc_page)
         self.mc_x = self._make_spin(-32768, 32767)
         self.mc_y = self._make_spin(-32768, 32767)
-        form.addRow("Boss X (px, H[0]):", self.mc_x)
-        form.addRow("Boss Y (px, H[1]):", self.mc_y)
-
-        labels = (
-            "Spawn Base ms (H[2]):",
-            "Spawn Rand ms (H[3]):",
-            "Target Count (H[4]):",
-            "Aux Param (H[5]):",
-            "Fall Speed px/s (H[6]):",
-            "Walk Speed px/s (H[7]):",
-            "Boss Speed px/s (H[8]):",
-            "Drop Base ms (H[9]):",
-            "Drop Rand ms (H[10]):",
-        )
-        self.mc_params: list[QtWidgets.QSpinBox] = []
-        for lbl in labels:
-            sb = self._make_spin(0, 65535)
-            self.mc_params.append(sb)
-            form.addRow(lbl, sb)
-
         self.mc_unk1 = self._make_spin(0, 255)
         self.mc_unk2 = self._make_spin(0, 255)
-        unk_row = QtWidgets.QHBoxLayout()
-        unk_row.addWidget(QtWidgets.QLabel("unk1:"))
-        unk_row.addWidget(self.mc_unk1)
-        unk_row.addWidget(QtWidgets.QLabel("unk2:"))
-        unk_row.addWidget(self.mc_unk2)
-        form.addRow("Header Bytes:", unk_row)
-        return page
+        self.mc_params = [self._make_spin(0, 65535) for _ in range(9)]
+        mc_form.addRow("X (px):", self.mc_x)
+        mc_form.addRow("Y (px):", self.mc_y)
+        mc_form.addRow("unk1:", self.mc_unk1)
+        mc_form.addRow("unk2:", self.mc_unk2)
+        mc_grid = QtWidgets.QGridLayout()
+        for idx, sp in enumerate(self.mc_params):
+            mc_grid.addWidget(QtWidgets.QLabel(f"P{idx}:"), idx // 3, (idx % 3) * 2)
+            mc_grid.addWidget(sp, idx // 3, (idx % 3) * 2 + 1)
+        mc_form.addRow("Params (9x u16):", mc_grid)
+        self._page_index["minigame_config"] = self.stack.addWidget(mc_page)
 
-    def _build_rush_config_page(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(page)
+        # --- Brick Rush Config (opcode 32) ---
+        rc_page = QtWidgets.QWidget()
+        rc_form = QtWidgets.QFormLayout(rc_page)
+        self.rc_header = [self._make_spin(0, 255) for _ in range(6)]
+        self.rc_params = [self._make_spin(0, 65535) for _ in range(5)]
+        rc_hdr_row = QtWidgets.QHBoxLayout()
+        for sp in self.rc_header:
+            rc_hdr_row.addWidget(sp)
+        rc_form.addRow("Header (6B):", rc_hdr_row)
+        for idx, sp in enumerate(self.rc_params):
+            rc_form.addRow(f"Param {idx}:", sp)
+        self._page_index["rush_config"] = self.stack.addWidget(rc_page)
 
-        labels = (
-            "Initial Rows (X[0]):",
-            "Base Scroll Speed (X[1]):",
-            "Ramp Increment (X[2]):",
-            "Max Scroll Speed (X[3]):",
-            "Ramp Divisor (X[4]):",
+        # --- Speed Config (opcode 33) ---
+        sc_page = QtWidgets.QWidget()
+        sc_form = QtWidgets.QFormLayout(sc_page)
+        self.sc_header = [self._make_spin(0, 255) for _ in range(6)]
+        self.sc_params = [self._make_spin(0, 65535) for _ in range(4)]
+        sc_hdr_row = QtWidgets.QHBoxLayout()
+        for sp in self.sc_header:
+            sc_hdr_row.addWidget(sp)
+        sc_form.addRow("Header (6B):", sc_hdr_row)
+        for idx, sp in enumerate(self.sc_params):
+            sc_form.addRow(f"Param {idx}:", sp)
+        self._page_index["speed_config"] = self.stack.addWidget(sc_page)
+
+        # --- Waypoint Path (opcode 8) ---
+        wp_page = QtWidgets.QWidget()
+        wp_layout = QtWidgets.QVBoxLayout(wp_page)
+        wp_layout.addWidget(QtWidgets.QLabel("Signed 16-bit values (comma-separated):"))
+        self.wp_edit = QtWidgets.QPlainTextEdit()
+        self.wp_edit.setMaximumHeight(120)
+        wp_layout.addWidget(self.wp_edit)
+        wp_layout.addStretch(1)
+        self._page_index["waypoint_path"] = self.stack.addWidget(wp_page)
+
+        # --- Control Marker (opcode 1) ---
+        cm_page = QtWidgets.QWidget()
+        cm_form = QtWidgets.QFormLayout(cm_page)
+        self.cm_arg0 = self._make_spin(0, 255)
+        self.cm_arg1 = self._make_spin(0, 255)
+        cm_form.addRow("Arg 0:", self.cm_arg0)
+        cm_form.addRow("Arg 1:", self.cm_arg1)
+        self._page_index["control_marker"] = self.stack.addWidget(cm_page)
+
+        # --- Raw Tail Bytes ---
+        rt_page = QtWidgets.QWidget()
+        rt_layout = QtWidgets.QVBoxLayout(rt_page)
+        rt_layout.addWidget(QtWidgets.QLabel("Hex payload (even number of hex characters):"))
+        self.rt_hex = QtWidgets.QPlainTextEdit()
+        self.rt_hex.setMaximumHeight(140)
+        rt_layout.addWidget(self.rt_hex)
+        rt_layout.addStretch(1)
+        self._page_index["raw_tail"] = self.stack.addWidget(rt_page)
+
+        # OK / Cancel buttons
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
         )
-        self.rc_params: list[QtWidgets.QSpinBox] = []
-        for lbl in labels:
-            sb = self._make_spin(0, 65535)
-            self.rc_params.append(sb)
-            form.addRow(lbl, sb)
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        main_layout.addWidget(buttons)
 
-        self.rc_header = QtWidgets.QLineEdit()
-        self.rc_header.setPlaceholderText("6 hex bytes (e.g. 00 00 00 00 00 00)")
-        form.addRow("Header Bytes (6B):", self.rc_header)
-        return page
+    def _on_item_preset_changed(self, _: int) -> None:
+        pid = self.item_preset.currentData()
+        if pid is not None and int(pid) > 0:
+            self.item_id.blockSignals(True)
+            self.item_id.setValue(int(pid))
+            self.item_id.blockSignals(False)
 
-    def _build_speed_config_page(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(page)
+    def _sync_item_preset_from_spin(self, val: int) -> None:
+        idx = self.item_preset.findData(int(val))
+        self.item_preset.blockSignals(True)
+        self.item_preset.setCurrentIndex(idx if idx >= 0 else 0)
+        self.item_preset.blockSignals(False)
 
-        labels = (
-            "Base Ball Speed (w[0]):",
-            "Speed Step / Hit (w[1]):",
-            "Max Bonus Speed (w[2]):",
-            "Aux Param (w[3]):",
+    def _update_moving_preview(self, *_: object) -> None:
+        if not hasattr(self, "mg_preview"):
+            return
+        mode_val = self.mg_mode.currentData()
+        self.mg_preview.set_params(
+            x=self.mg_x.value(),
+            y=self.mg_y.value(),
+            mode=int(mode_val) if mode_val is not None else 0,
+            speed=self.mg_speed.value(),
+            damping=self.mg_damping.value(),
+            subgrid_id=self.mg_subgrid.value(),
+            count=self.mg_count.value(),
+            impulse=self.mg_impulse.value(),
+            spacing=self.mg_spacing.value(),
+            bound1=self.mg_bound1.value(),
+            bound2=self.mg_bound2.value(),
         )
-        self.sc_params: list[QtWidgets.QSpinBox] = []
-        for lbl in labels:
-            sb = self._make_spin(0, 65535)
-            self.sc_params.append(sb)
-            form.addRow(lbl, sb)
-
-        self.sc_header = QtWidgets.QLineEdit()
-        self.sc_header.setPlaceholderText("6 hex bytes (e.g. 00 00 00 00 00 00)")
-        form.addRow("Header Bytes (6B):", self.sc_header)
-        return page
-
-    def _build_raw_tail_page(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(page)
-        layout.addWidget(QtWidgets.QLabel("Raw Trailing Hex Bytes (e.g. '01 00 ff' or '0100ff'):"))
-        self.raw_hex_edit = QtWidgets.QPlainTextEdit()
-        self.raw_hex_edit.setMaximumHeight(140)
-        layout.addWidget(self.raw_hex_edit)
-        return page
-
-    def _on_type_changed(self, new_type: str) -> None:
-        if self._is_new:
-            self._event = default_event_for_type(new_type)
-            self._load_event(self._event)
 
     def _load_event(self, ev: dict[str, Any]) -> None:
-        ev_type = str(ev.get("type", "raw_tail"))
+        ev_type = str(ev.get("type", "moving_group"))
         if ev_type not in self._page_index:
             ev_type = "raw_tail"
 
-        self.type_combo.blockSignals(True)
-        self.type_combo.setCurrentText(ev_type)
-        self.type_combo.blockSignals(False)
-        self.stack.setCurrentIndex(self._page_index[ev_type])
+        combo_idx = self.type_combo.findData(ev_type)
+        if combo_idx >= 0:
+            self.type_combo.blockSignals(True)
+            self.type_combo.setCurrentIndex(combo_idx)
+            self.type_combo.blockSignals(False)
+
+        self.stack.setCurrentIndex(self._page_index.get(ev_type, 0))
 
         if ev_type in ("powerup", "star"):
+            is_star = ev_type == "star"
+            self.item_id.setMinimum(51 if is_star else 1)
             self.item_x.setValue(int(ev.get("x", 0)))
             self.item_y.setValue(int(ev.get("y", 0)))
-            item_id = int(ev.get("item_id", 51 if ev_type == "star" else 1))
-            idx = self.item_id_combo.findData(item_id)
-            if idx < 0:
-                self.item_id_combo.addItem(f"{item_id} - Custom Item", item_id)
-                idx = self.item_id_combo.count() - 1
-            self.item_id_combo.setCurrentIndex(idx)
+            self.item_id.setValue(int(ev.get("item_id", 51 if is_star else 6)))
             self.item_unk1.setValue(int(ev.get("unk1", 7)))
             self.item_unk2.setValue(int(ev.get("unk2", 0)))
+            self._sync_item_preset_from_spin(self.item_id.value())
 
         elif ev_type == "moving_group":
             params = list(ev.get("params", [0] * 9))
             while len(params) < 9:
                 params.append(0)
+
             self.mg_x.setValue(int(ev.get("x", 0)))
             self.mg_y.setValue(int(ev.get("y", 0)))
             mode_val = int(params[0])
             m_idx = self.mg_mode.findData(mode_val)
             if m_idx < 0:
                 self.mg_mode.addItem(f"{mode_val} - Custom Mode", mode_val)
-                m_idx = self.mg_mode.count() - 1
+                m_idx = self.mg_mode.findData(mode_val)
             self.mg_mode.setCurrentIndex(m_idx)
+
             self.mg_speed.setValue(_u16_to_s16(int(params[1])))
             self.mg_damping.setValue(int(params[2]))
-            self.mg_subgrid.setValue(int(params[3]))
-            self.mg_subgrid_lbl.setText(f"/l[{self._subgrid_base + int(params[3])}]")
+            sub_id = int(params[3])
+            if sub_id > self.mg_subgrid.maximum():
+                self.mg_subgrid.setMaximum(sub_id)
+            self.mg_subgrid.setValue(sub_id)
+            self.mg_subgrid_lbl.setText(f"/l[{self._subgrid_base + sub_id}]")
             self.mg_count.setValue(int(params[4]))
             self.mg_impulse.setValue(int(params[5]))
             self.mg_spacing.setValue(_u16_to_s16(int(params[6])))
-            self.mg_min_rad.setValue(_u16_to_s16(int(params[7])))
-            self.mg_max_rad.setValue(_u16_to_s16(int(params[8])))
+            self.mg_bound1.setValue(_u16_to_s16(int(params[7])))
+            self.mg_bound2.setValue(_u16_to_s16(int(params[8])))
             self.mg_unk1.setValue(int(ev.get("unk1", 0)))
             self.mg_unk2.setValue(int(ev.get("unk2", 0)))
-
-        elif ev_type == "waypoint_path":
-            vals = [int(v) for v in ev.get("values", [])]
-            padded = vals + [0] * max(0, 12 - len(vals))
-            self.wp_v0.setValue(padded[0])
-            self.wp_v1.setValue(padded[1])
-            self.wp_speed.setValue(padded[2])
-            for idx in range(4):
-                self.wp_points[idx][0].setValue(padded[3 + idx * 2])
-                self.wp_points[idx][1].setValue(padded[4 + idx * 2])
-            loop_val = padded[11]
-            l_idx = self.wp_loop.findData(loop_val)
-            if l_idx < 0:
-                self.wp_loop.addItem(f"{loop_val} - Custom", loop_val)
-                l_idx = self.wp_loop.count() - 1
-            self.wp_loop.setCurrentIndex(l_idx)
-            self.wp_raw_override.setText(", ".join(str(v) for v in vals) if len(vals) != 12 else "")
-
-        elif ev_type == "control_marker":
-            args = list(ev.get("args", [0, 0]))
-            while len(args) < 2:
-                args.append(0)
-            self.cm_arg0.setValue(int(args[0]))
-            self.cm_arg1.setValue(int(args[1]))
+            self._update_moving_preview()
 
         elif ev_type == "boss_spawn":
             self.bs_x.setValue(int(ev.get("x", 0)))
             self.bs_y.setValue(int(ev.get("y", 0)))
             self.bs_param.setValue(int(ev.get("param", 0)))
             self.bs_unk1.setValue(int(ev.get("unk1", 0)))
-            mids = list(ev.get("unk_mid", [0, 0, 0]))
-            while len(mids) < 3:
-                mids.append(0)
-            for i in range(3):
-                self.bs_mid[i].setValue(int(mids[i]))
+            mid = list(ev.get("unk_mid", [0, 0, 0]))
+            for idx, sp in enumerate(self.bs_mid):
+                sp.setValue(int(mid[idx]) if idx < len(mid) else 0)
 
         elif ev_type == "minigame_config":
             self.mc_x.setValue(int(ev.get("x", 0)))
             self.mc_y.setValue(int(ev.get("y", 0)))
-            params = list(ev.get("params", [0] * 9))
-            while len(params) < 9:
-                params.append(0)
-            for i in range(9):
-                self.mc_params[i].setValue(int(params[i]))
             self.mc_unk1.setValue(int(ev.get("unk1", 0)))
             self.mc_unk2.setValue(int(ev.get("unk2", 0)))
+            params = list(ev.get("params", [0] * 9))
+            for idx, sp in enumerate(self.mc_params):
+                sp.setValue(int(params[idx]) if idx < len(params) else 0)
 
         elif ev_type == "rush_config":
+            hdr = list(ev.get("header", [0] * 6))
+            for idx, sp in enumerate(self.rc_header):
+                sp.setValue(int(hdr[idx]) if idx < len(hdr) else 0)
             params = list(ev.get("params", [0] * 5))
-            while len(params) < 5:
-                params.append(0)
-            for i in range(5):
-                self.rc_params[i].setValue(int(params[i]))
-            hdr = [int(b) & 0xFF for b in ev.get("header", [0] * 6)]
-            self.rc_header.setText(" ".join(f"{b:02X}" for b in hdr[:6]))
+            for idx, sp in enumerate(self.rc_params):
+                sp.setValue(int(params[idx]) if idx < len(params) else 0)
 
         elif ev_type == "speed_config":
+            hdr = list(ev.get("header", [0] * 6))
+            for idx, sp in enumerate(self.sc_header):
+                sp.setValue(int(hdr[idx]) if idx < len(hdr) else 0)
             params = list(ev.get("params", [0] * 4))
-            while len(params) < 4:
-                params.append(0)
-            for i in range(4):
-                self.sc_params[i].setValue(int(params[i]))
-            hdr = [int(b) & 0xFF for b in ev.get("header", [0] * 6)]
-            self.sc_header.setText(" ".join(f"{b:02X}" for b in hdr[:6]))
+            for idx, sp in enumerate(self.sc_params):
+                sp.setValue(int(params[idx]) if idx < len(params) else 0)
+
+        elif ev_type == "waypoint_path":
+            vals = [str(int(v)) for v in ev.get("values", [])]
+            self.wp_edit.setPlainText(", ".join(vals))
+
+        elif ev_type == "control_marker":
+            args = list(ev.get("args", [0, 0]))
+            self.cm_arg0.setValue(int(args[0]) if len(args) > 0 else 0)
+            self.cm_arg1.setValue(int(args[1]) if len(args) > 1 else 0)
 
         elif ev_type == "raw_tail":
-            self.raw_hex_edit.setPlainText(str(ev.get("hex", "")))
+            self.rt_hex.setPlainText(str(ev.get("hex", "")))
 
-    def _parse_hex_bytes(self, text: str, exact_len: int) -> list[int]:
-        cleaned = "".join(text.split())
-        raw = bytes.fromhex(cleaned) if cleaned else b""
-        if len(raw) != exact_len:
-            raise ValueError(f"Header must be exactly {exact_len} hex bytes (got {len(raw)}).")
-        return list(raw)
+    def _on_type_changed(self, _: int) -> None:
+        ev_type = str(self.type_combo.currentData())
+        self._load_event(default_event_for_type(ev_type, tile_px=self._tile_px))
 
-    def _on_accept(self) -> None:
-        try:
-            self._event = self._collect_event()
-        except Exception as exc:
-            QtWidgets.QMessageBox.warning(self, "Invalid Event Data", str(exc))
-            return
-        self.accept()
-
-    def _collect_event(self) -> dict[str, Any]:
-        ev_type = self.type_combo.currentText()
+    def _build_event_dict(self) -> dict[str, Any]:
+        ev_type = str(self.type_combo.currentData())
 
         if ev_type in ("powerup", "star"):
+            is_star = ev_type == "star"
             x = self.item_x.value()
             y = self.item_y.value()
-            item_id = int(self.item_id_combo.currentData())
-            min_id = 51 if ev_type == "star" else 1
-            if item_id < min_id:
-                raise ValueError(f"Item ID must be >= {min_id} for '{ev_type}'.")
+            item_id = self.item_id.value()
+            if is_star and item_id < 51:
+                raise ValueError("Star / Gift item_id must be >= 51.")
+            if not is_star and item_id < 1:
+                raise ValueError("Power-Up item_id must be >= 1.")
             return {
                 "type": ev_type,
-                "opcode": 21 if ev_type == "star" else 20,
+                "opcode": 21 if is_star else 20,
                 "x": x,
                 "y": y,
                 "raw_x": x * self._tile_px,
@@ -533,6 +550,7 @@ class EventEditorDialog(QtWidgets.QDialog):
             }
 
         if ev_type == "moving_group":
+            mode_val = self.mg_mode.currentData()
             return {
                 "type": "moving_group",
                 "opcode": 22,
@@ -541,44 +559,17 @@ class EventEditorDialog(QtWidgets.QDialog):
                 "unk1": self.mg_unk1.value(),
                 "unk2": self.mg_unk2.value(),
                 "params": [
-                    int(self.mg_mode.currentData()),
+                    int(mode_val) if mode_val is not None else 0,
                     _s16_to_u16(self.mg_speed.value()),
                     self.mg_damping.value(),
                     self.mg_subgrid.value(),
                     self.mg_count.value(),
                     self.mg_impulse.value(),
                     _s16_to_u16(self.mg_spacing.value()),
-                    _s16_to_u16(self.mg_min_rad.value()),
-                    _s16_to_u16(self.mg_max_rad.value()),
+                    _s16_to_u16(self.mg_bound1.value()),
+                    _s16_to_u16(self.mg_bound2.value()),
                 ],
             }
-
-        if ev_type == "waypoint_path":
-            raw_txt = self.wp_raw_override.text().strip()
-            if raw_txt:
-                values = [int(tok.strip()) for tok in raw_txt.split(",") if tok.strip()]
-                for v in values:
-                    if not (-32768 <= v <= 32767):
-                        raise ValueError(f"Waypoint value out of int16 range: {v}")
-            else:
-                values = [
-                    self.wp_v0.value(),
-                    self.wp_v1.value(),
-                    self.wp_speed.value(),
-                    self.wp_points[0][0].value(),
-                    self.wp_points[0][1].value(),
-                    self.wp_points[1][0].value(),
-                    self.wp_points[1][1].value(),
-                    self.wp_points[2][0].value(),
-                    self.wp_points[2][1].value(),
-                    self.wp_points[3][0].value(),
-                    self.wp_points[3][1].value(),
-                    int(self.wp_loop.currentData()),
-                ]
-            return {"type": "waypoint_path", "opcode": 8, "values": values}
-
-        if ev_type == "control_marker":
-            return {"type": "control_marker", "opcode": 1, "args": [self.cm_arg0.value(), self.cm_arg1.value()]}
 
         if ev_type == "boss_spawn":
             return {
@@ -588,7 +579,7 @@ class EventEditorDialog(QtWidgets.QDialog):
                 "y": self.bs_y.value(),
                 "param": self.bs_param.value(),
                 "unk1": self.bs_unk1.value(),
-                "unk_mid": [sb.value() for sb in self.bs_mid],
+                "unk_mid": [sp.value() for sp in self.bs_mid],
             }
 
         if ev_type == "minigame_config":
@@ -599,28 +590,66 @@ class EventEditorDialog(QtWidgets.QDialog):
                 "y": self.mc_y.value(),
                 "unk1": self.mc_unk1.value(),
                 "unk2": self.mc_unk2.value(),
-                "params": [sb.value() for sb in self.mc_params],
+                "params": [sp.value() for sp in self.mc_params],
             }
 
         if ev_type == "rush_config":
             return {
                 "type": "rush_config",
                 "opcode": 32,
-                "header": self._parse_hex_bytes(self.rc_header.text(), 6),
-                "params": [sb.value() for sb in self.rc_params],
+                "header": [sp.value() for sp in self.rc_header],
+                "params": [sp.value() for sp in self.rc_params],
             }
 
         if ev_type == "speed_config":
             return {
                 "type": "speed_config",
                 "opcode": 33,
-                "header": self._parse_hex_bytes(self.sc_header.text(), 6),
-                "params": [sb.value() for sb in self.sc_params],
+                "header": [sp.value() for sp in self.sc_header],
+                "params": [sp.value() for sp in self.sc_params],
             }
 
-        cleaned_hex = "".join(self.raw_hex_edit.toPlainText().split())
-        raw_bytes = bytes.fromhex(cleaned_hex)
-        return {"type": "raw_tail", "hex": raw_bytes.hex()}
+        if ev_type == "waypoint_path":
+            raw_text = self.wp_edit.toPlainText().strip()
+            vals: list[int] = []
+            if raw_text:
+                for token in raw_text.replace("\n", ",").split(","):
+                    tok = token.strip()
+                    if not tok:
+                        continue
+                    v = int(tok)
+                    if not (-32768 <= v <= 32767):
+                        raise ValueError(f"Waypoint value out of int16 range: {v}")
+                    vals.append(v)
+            return {
+                "type": "waypoint_path",
+                "opcode": 8,
+                "values": vals,
+            }
+
+        if ev_type == "control_marker":
+            return {
+                "type": "control_marker",
+                "opcode": 1,
+                "args": [self.cm_arg0.value(), self.cm_arg1.value()],
+            }
+
+        hex_clean = "".join(self.rt_hex.toPlainText().split())
+        bytes.fromhex(hex_clean)  # Validate hex string
+        return {
+            "type": "raw_tail",
+            "hex": hex_clean.lower(),
+        }
+
+    def _on_accept(self) -> None:
+        try:
+            self._event = self._build_event_dict()
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Invalid Event Data", str(exc))
+            return
+        self.accept()
 
     def get_event(self) -> dict[str, Any]:
         return copy.deepcopy(self._event)
+
+    result_event = get_event

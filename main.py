@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 
 from Qt import QtWidgets
@@ -11,6 +12,8 @@ def main() -> int:
     app = QtWidgets.QApplication(sys.argv)
     window = MainWindow()
     window.show()
+    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
+        window.load_jar_path(sys.argv[1])
     return app.exec_() if hasattr(app, "exec_") else app.exec()
 
 

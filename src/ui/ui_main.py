@@ -33,6 +33,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle("Block Breaker Deluxe 2 - Modding Studio (bbd2tools)")
         self.setMinimumSize(800, 600)
         self.resize(900, 640)
+        self.setAcceptDrops(True)
 
         self.jar_session: JarSession | None = None
         self.level_model: LevelArchiveModel | None = None
@@ -137,7 +138,37 @@ class MainWindow(QtWidgets.QMainWindow):
         self.archive_tab.status_message.connect(self.statusBar().showMessage)
         self.tabs.addTab(self.archive_tab, "Archives")
 
-        self.statusBar().showMessage("Ready. Use File -> Open JAR... to load a game JAR.")
+        self.statusBar().showMessage("Ready. Use File -> Open JAR... or drag & drop a .jar file here.")
+
+    def _extract_dropped_jar(self, mime_data) -> str | None:
+        if mime_data is None or not mime_data.hasUrls():
+            return None
+        for url in mime_data.urls():
+            if url.isLocalFile():
+                local_path = url.toLocalFile()
+                if local_path.lower().endswith(".jar") and os.path.isfile(local_path):
+                    return local_path
+        return None
+
+    def dragEnterEvent(self, event) -> None:
+        if self._extract_dropped_jar(event.mimeData()) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if self._extract_dropped_jar(event.mimeData()) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        jar_path = self._extract_dropped_jar(event.mimeData())
+        if jar_path is not None:
+            event.acceptProposedAction()
+            self.load_jar_path(jar_path)
+        else:
+            event.ignore()
 
     def _update_undo_redo_actions(self, *_: object) -> None:
         cur = self.tabs.currentWidget()
@@ -302,7 +333,11 @@ class MainWindow(QtWidgets.QMainWindow):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "Open Block Breaker Deluxe 2 JAR", "", "JAR Archives (*.jar);;All Files (*)"
         )
-        if not path:
+        if path:
+            self.load_jar_path(path)
+
+    def load_jar_path(self, path: str) -> None:
+        if not path or not os.path.isfile(path):
             return
 
         stage = "Opening JAR container"

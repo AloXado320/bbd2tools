@@ -10,7 +10,7 @@ from src.sprite_loader import (
 )
 
 
-SPRITE_ARCHIVES = ("si", "sm", "sb", "d1")
+SPRITE_ARCHIVES = ("si", "si1", "si2", "sm", "sm1", "sb", "d1")
 
 TRANSFORM_LABELS: tuple[tuple[int, str], ...] = (
     (0, "0 - None"),

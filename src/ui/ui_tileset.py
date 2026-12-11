@@ -437,7 +437,7 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         self._selected_tile_id: int = -1
         self._active_color_idx: int = 1
         self._patch_tiles: list[list[int]] = []
-        self._current_ext_target: tuple[int, str, int] | None = None  # (si_entry, view_mode, item_idx)
+        self._current_ext_target: tuple[str, int, str, int] | None = None  # (archive, entry, view_mode, item_idx)
         self._pending_sync: bool = False
 
         self._sync_timer = QtCore.QTimer(self)
@@ -635,7 +635,8 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         self.palette_combo.blockSignals(False)
 
         if not same_model:
-            default_zoom = 4 if self._tile_px() >= 20 else 8
+            tp = self._tile_px()
+            default_zoom = 4 if tp >= 20 else (6 if tp >= 15 else 8)
             z_idx = self.zoom_combo.findData(default_zoom)
             if z_idx >= 0:
                 self.zoom_combo.setCurrentIndex(z_idx)
@@ -693,8 +694,8 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
     # -------------------------------------------------------------------------
     # Block Classification & External /si[XX] Overlay Resolution
     # -------------------------------------------------------------------------
-    def _resolve_external_sprite_target(self, tile_id: int) -> tuple[int, str, int] | None:
-        """Return (si_entry_idx, sprite_tab_view_mode, item_idx) if block draws an external /si sprite."""
+    def _resolve_external_sprite_target(self, tile_id: int) -> tuple[str, int, str, int] | None:
+        """Return (archive_name, local_entry_idx, view_mode, item_idx) if block draws an external sprite."""
         if self._resolver is None:
             return None
         bdef = self._resolver.get_brick_def(tile_id)
@@ -707,15 +708,18 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         overlay_anim = bdef[9] if len(bdef) > 9 else 0
 
         if brick_t == 13:
-            return (SI_BUMPER_ENTRY, "Frames", 0)
+            arch, idx = self._resolver.resolve_si_source(SI_BUMPER_ENTRY)
+            return (arch, idx, "Frames", 0)
         if brick_t == 12:
-            return (SI_FALLING_BLOCK_ENTRY, "Animations", 1)
+            arch, idx = self._resolver.resolve_si_source(SI_FALLING_BLOCK_ENTRY)
+            return (arch, idx, "Animations", 1)
         if overlay_offset >= 0:
-            si_idx = 20 + overlay_offset
+            arch, idx = self._resolver.resolve_si_source(20 + overlay_offset)
             anim_id = 0 if behavior in (12, 13, 14, 20) else overlay_anim
-            return (si_idx, "Animations", anim_id)
+            return (arch, idx, "Animations", anim_id)
         if behavior == 19:
-            return (SI_SWITCH_ENTRY, "Frames", 0)
+            arch, idx = self._resolver.resolve_si_source(SI_SWITCH_ENTRY)
+            return (arch, idx, "Frames", 0)
         return None
 
     def _patch_has_base_graphics(self, tile_id: int, patch_tiles: list[list[int]]) -> bool:
@@ -734,7 +738,7 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
                         return True
         return False
 
-    def _classify_block(self, tile_id: int) -> tuple[str, tuple[int, str, int] | None]:
+    def _classify_block(self, tile_id: int) -> tuple[str, tuple[str, int, str, int] | None]:
         """Classify block as 'tileset', 'hybrid', or 'sprite_only' along with its external /si target."""
         ext_target = self._resolve_external_sprite_target(tile_id)
         patch_tiles = self._compute_patch_tiles(tile_id)
@@ -840,9 +844,9 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             pm = self._resolver.get_brick_pixmap(tid, def_w, def_h, pal_idx)
 
             if kind == "hybrid" and ext_target is not None:
-                badge = f" +si{ext_target[0]:02d}"
+                badge = f" +{ext_target[0]}{ext_target[1]:02d}"
             elif kind == "sprite_only" and ext_target is not None:
-                badge = f" [si{ext_target[0]:02d}]"
+                badge = f" [{ext_target[0]}{ext_target[1]:02d}]"
             else:
                 badge = ""
 
@@ -976,10 +980,10 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         is_indexed = (self._si_sprite.flags & 0x1000000) != 0
 
         if ext_target is not None:
-            si_idx, view_mode, item_idx = ext_target
+            arch, local_idx, view_mode, item_idx = ext_target
             self.btn_edit_sprite.setEnabled(True)
-            self.btn_edit_sprite.setText(f"Edit /si[{si_idx:02d}] in Sprites ->")
-            self.btn_edit_sprite.setToolTip(f"Jump to /si[{si_idx:02d}] ({view_mode} #{item_idx}) in Sprites tab")
+            self.btn_edit_sprite.setText(f"Edit /{arch}[{local_idx:02d}] in Sprites ->")
+            self.btn_edit_sprite.setToolTip(f"Jump to /{arch}[{local_idx:02d}] ({view_mode} #{item_idx}) in Sprites tab")
         else:
             self.btn_edit_sprite.setEnabled(False)
             self.btn_edit_sprite.setText("No External /si Sprite")
@@ -1010,7 +1014,7 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             flat_ids = [t - 1 for row in self._patch_tiles for t in row if t > 0]
             if kind == "hybrid" and ext_target is not None:
                 self.lbl_patch_info.setText(
-                    f"Block #{tid:03d} [HYBRID] ({pw}x{ph}) | Base /si[8]: {flat_ids} + Overlay /si[{ext_target[0]:02d}]"
+                    f"Block #{tid:03d} [HYBRID] ({pw}x{ph}) | Base /si[8]: {flat_ids} + Overlay /{ext_target[0]}[{ext_target[1]:02d}]"
                 )
             else:
                 self.lbl_patch_info.setText(
@@ -1032,7 +1036,7 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             )
             self.btn_import_png.setEnabled(False)
             self.btn_export_png.setEnabled(not ov_img.isNull())
-            si_label = f"/si[{ext_target[0]:02d}]" if ext_target is not None else "Sprites tab"
+            si_label = f"/{ext_target[0]}[{ext_target[1]:02d}]" if ext_target is not None else "Sprites tab"
             self.lbl_patch_info.setText(
                 f"Block #{tid:03d} [SPRITE-ONLY] ({pw}x{ph}) | Drawn by {si_label} - use 'Edit {si_label} in Sprites ->'."
             )
@@ -1040,8 +1044,8 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
     def _on_jump_to_sprite(self) -> None:
         if self._current_ext_target is None:
             return
-        si_idx, view_mode, item_idx = self._current_ext_target
-        self.open_sprite_requested.emit("si", si_idx, view_mode, item_idx)
+        arch, local_idx, view_mode, item_idx = self._current_ext_target
+        self.open_sprite_requested.emit(arch, local_idx, view_mode, item_idx)
 
     def _load_rule_form(self, rec: dict[str, Any] | None) -> None:
         if rec is None:

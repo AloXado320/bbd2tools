@@ -1575,9 +1575,11 @@ class BrickTilesetResolver:
         brick_properties: list[dict[str, Any]],
         tileset_map: dict[str, Any] | None,
         tile_px: int | None = None,
+        si1_entries: list[bytes] | None = None,
     ) -> None:
         self._si_entries = si_entries
-        self._si_sprites: dict[int, BSprite] = {}
+        self._si1_entries = si1_entries
+        self._si_sprites: dict[tuple[str, int], BSprite] = {}
 
         base_sprite = self.get_si_sprite(SI_BRICK_TILESET_ENTRY)
         if base_sprite is None:
@@ -1607,22 +1609,35 @@ class BrickTilesetResolver:
         self._build_patch_lookup()
         self._render_cache: dict[tuple[int, int, int, int], BrickSpriteRender] = {}
 
+    def resolve_si_source(self, entry_idx: int) -> tuple[str, int]:
+        """Resolve logical /si index across single /si or split /si + /si1 archives (e.g. N80)."""
+        if 0 <= entry_idx < len(self._si_entries):
+            return ("si", entry_idx)
+        if self._si1_entries is not None and entry_idx >= 19:
+            si1_idx = entry_idx - 19
+            if 0 <= si1_idx < len(self._si1_entries):
+                return ("si1", si1_idx)
+        return ("si", entry_idx)
+
     def get_si_sprite(self, entry_idx: int) -> BSprite | None:
-        if entry_idx in self._si_sprites:
-            return self._si_sprites[entry_idx]
-        if 0 <= entry_idx < len(self._si_entries) and self._si_entries[entry_idx]:
-            raw = self._si_entries[entry_idx]
+        arch_name, local_idx = self.resolve_si_source(entry_idx)
+        key = (arch_name, local_idx)
+        if key in self._si_sprites:
+            return self._si_sprites[key]
+        entries = self._si1_entries if arch_name == "si1" else self._si_entries
+        if entries is not None and 0 <= local_idx < len(entries) and entries[local_idx]:
+            raw = entries[local_idx]
             try:
                 sp = BSprite(raw)
             except Exception as exc:
                 raise ValueError(
-                    f"Failed to parse /si[{entry_idx}] as BSprite "
+                    f"Failed to parse /{arch_name}[{local_idx}] as BSprite "
                     f"(size={len(raw)} bytes, head={raw[:16].hex(' ')}): {exc}"
                 ) from exc
-            alpha_idx = detect_alpha_map_index("si", self._si_entries, entry_idx, sp)
+            alpha_idx = detect_alpha_map_index(arch_name, entries, local_idx, sp)
             if alpha_idx is not None:
-                sp.set_alpha_map(self._si_entries[alpha_idx])
-            self._si_sprites[entry_idx] = sp
+                sp.set_alpha_map(entries[alpha_idx])
+            self._si_sprites[key] = sp
             return sp
         return None
 

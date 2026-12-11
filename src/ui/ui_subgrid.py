@@ -7,7 +7,7 @@ from typing import Any
 
 from Qt import QtCore, QtWidgets
 
-from src.level_codec import EXTRA_MODE_NAMES, MOVING_SUBGRID_START, LevelArchiveModel
+from src.level_codec import EXTRA_MODE_OFFSETS, LevelArchiveModel
 from src.sprite_loader import BrickTilesetResolver
 from src.ui.event_editor import EventEditorDialog
 from src.ui.level_canvas import LevelCanvasWidget, SnapshotHistory, fallback_color_for_tile
@@ -278,7 +278,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
         if self._level_model is not None:
             for sub_id in sorted(self._level_model.moving_subgrids.keys()):
                 sub = self._level_model.moving_subgrids[sub_id]
-                arch_idx = MOVING_SUBGRID_START + sub_id
+                arch_idx = self._level_model.subgrid_start + sub_id
                 used_by = self._usage_map.get(sub_id, [])
                 use_tag = f" ({len(used_by)} lvls)" if used_by else ""
                 label = f"Sub {sub_id:02d} (/l[{arch_idx}]) {sub['width']}x{sub['height']}{use_tag}"
@@ -289,7 +289,7 @@ class MovingSubgridTab(QtWidgets.QWidget):
 
             for entry_idx in sorted(self._level_model.extra_modes.keys()):
                 mode = self._level_model.extra_modes[entry_idx]
-                short_name = EXTRA_MODE_NAMES.get(entry_idx, f"Mode {entry_idx}")
+                short_name = mode.get("mode_name", f"Mode {entry_idx}")
                 label = f"Mode /l[{entry_idx}] {short_name} ({mode['width']}x{mode['height']})"
                 key = ("extra", entry_idx)
                 self.subgrid_combo.addItem(label, key)
@@ -342,13 +342,14 @@ class MovingSubgridTab(QtWidgets.QWidget):
             else:
                 self.lbl_usage.setText("Unused")
         else:
+            mode_off = int(data.get("mode_offset", key_id - self._level_model.extra_mode_start))
             hints = {
-                87: "3-row strips + speed_config",
-                88: "6-row paired strips",
-                89: "3-row center strips",
-                90: "1-row pool + rush_config",
+                0: "3-row strips + speed_config",
+                1: "6-row paired strips",
+                2: "3-row center strips",
+                3: "1-row pool + rush_config",
             }
-            self.lbl_usage.setText(hints.get(key_id, f"Mode /l[{key_id}]"))
+            self.lbl_usage.setText(hints.get(mode_off, f"Mode /l[{key_id}]"))
 
         self.spin_grid_w.setValue(int(data["width"]))
         self.spin_grid_h.setValue(int(data["height"]))
@@ -504,7 +505,8 @@ class MovingSubgridTab(QtWidgets.QWidget):
         _, _, data = cur
 
         tp = self._level_model.tile_px if self._level_model is not None else 10
-        dlg = EventEditorDialog(is_new=True, tile_px=tp, parent=self)
+        sg_base = self._level_model.subgrid_start if self._level_model is not None else 68
+        dlg = EventEditorDialog(is_new=True, tile_px=tp, subgrid_base=sg_base, parent=self)
         res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
         if res != QtWidgets.QDialog.Accepted:
             return
@@ -533,7 +535,8 @@ class MovingSubgridTab(QtWidgets.QWidget):
             return
 
         tp = self._level_model.tile_px if self._level_model is not None else 10
-        dlg = EventEditorDialog(event_data=events[row], is_new=False, tile_px=tp, parent=self)
+        sg_base = self._level_model.subgrid_start if self._level_model is not None else 68
+        dlg = EventEditorDialog(event_data=events[row], is_new=False, tile_px=tp, subgrid_base=sg_base, parent=self)
         res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
         if res != QtWidgets.QDialog.Accepted:
             return
@@ -610,11 +613,13 @@ class MovingSubgridTab(QtWidgets.QWidget):
 
             if kind == "subgrid":
                 updated["subgrid_id"] = key_id
-                updated["archive_index"] = MOVING_SUBGRID_START + key_id
+                updated["archive_index"] = self._level_model.subgrid_start + key_id
                 self._level_model.moving_subgrids[key_id] = updated
             else:
                 updated["archive_index"] = key_id
-                updated["mode_name"] = EXTRA_MODE_NAMES.get(key_id, f"Extra Mode #{key_id}")
+                mode_off = key_id - self._level_model.extra_mode_start
+                updated["mode_offset"] = mode_off
+                updated["mode_name"] = EXTRA_MODE_OFFSETS.get(mode_off, f"Extra Mode #{key_id}")
                 self._level_model.extra_modes[key_id] = updated
 
             self._refresh_combo(keep_selected=True)

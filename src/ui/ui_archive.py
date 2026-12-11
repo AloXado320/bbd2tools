@@ -4,12 +4,9 @@ from Qt import QtCore, QtWidgets
 
 from parser import detect_extension
 from src.level_codec import (
-    CAMPAIGN_LEVEL_COUNT,
     CAMPAIGN_START_INDEX,
-    EXTRA_MODE_NAMES,
-    MOVING_SUBGRID_END,
-    MOVING_SUBGRID_START,
-    TILESET_MAP_INDEX,
+    EXTRA_MODE_OFFSETS,
+    detect_l_archive_layout,
 )
 from src.sprite_loader import KNOWN_ALPHA_PAIRS
 
@@ -52,7 +49,13 @@ SI_ENTRY_LABELS: dict[int, str] = {
 }
 
 
-def describe_archive_entry(archive_name: str, idx: int, blob: bytes, ext: str) -> str:
+def describe_archive_entry(
+    archive_name: str,
+    idx: int,
+    blob: bytes,
+    ext: str,
+    l_layout: dict[str, int] | None = None,
+) -> str:
     """Return a concise in-game role or track description for an archive entry."""
     if not blob:
         return "Empty slot"
@@ -71,15 +74,23 @@ def describe_archive_entry(archive_name: str, idx: int, blob: bytes, ext: str) -
             return "Brick Attributes (tile -> mat/var)"
         if idx == 1:
             return "Brick, World & Shop Rules (j.bO)"
-        if CAMPAIGN_START_INDEX <= idx < CAMPAIGN_START_INDEX + CAMPAIGN_LEVEL_COUNT:
+        c_end = l_layout["campaign_end"] if l_layout else 66
+        ts_idx = l_layout["tileset_index"] if l_layout else 67
+        sg_start = l_layout["subgrid_start"] if l_layout else 68
+        ex_start = l_layout["extra_mode_start"] if l_layout else 87
+        spw = l_layout["stages_per_world"] if l_layout else 8
+
+        if CAMPAIGN_START_INDEX <= idx < c_end:
             lvl_idx = idx - CAMPAIGN_START_INDEX
-            return f"Campaign L{lvl_idx:02d} (W{(lvl_idx // 8) + 1}-S{(lvl_idx % 8) + 1})"
-        if idx == TILESET_MAP_INDEX:
+            w, s = (8, 8) if (spw == 7 and lvl_idx == 56) else ((lvl_idx // spw) + 1, (lvl_idx % spw) + 1)
+            return f"Campaign L{lvl_idx:02d} (W{w}-S{s})"
+        if idx == ts_idx:
             return "Tileset Layout Map (/si[8])"
-        if MOVING_SUBGRID_START <= idx < MOVING_SUBGRID_END:
-            return f"Moving Sub-Grid #{idx - MOVING_SUBGRID_START:02d}"
-        if idx in EXTRA_MODE_NAMES:
-            return f"Mode: {EXTRA_MODE_NAMES[idx]}"
+        if sg_start <= idx < ex_start:
+            return f"Moving Sub-Grid #{idx - sg_start:02d}"
+        mode_off = idx - ex_start
+        if mode_off in EXTRA_MODE_OFFSETS:
+            return f"Mode: {EXTRA_MODE_OFFSETS[mode_off]}"
         return f"Extra Level Data #{idx:02d}"
 
     if logical == "s":
@@ -103,8 +114,11 @@ def describe_archive_entry(archive_name: str, idx: int, blob: bytes, ext: str) -
             base += f" (+alpha[{pairs[idx]:02d}])"
         return base
 
-    if logical in ("sm", "sb"):
-        kind = "Menu Sprite" if logical == "sm" else "Boss Sprite"
+    if logical in ("si1", "si2"):
+        return f"In-Game Split Sprite ({logical}) #{idx:02d}"
+
+    if logical in ("sm", "sm1", "sb"):
+        kind = "Boss Sprite" if logical == "sb" else "Menu Sprite"
         suffix = f" (+alpha[{pairs[idx]:02d}])" if idx in pairs else ""
         return f"{kind} #{idx:02d}{suffix}"
 
@@ -180,11 +194,12 @@ class ArchiveManagerTab(QtWidgets.QWidget):
 
     def _populate_table(self, archive_name: str) -> None:
         payloads = self.archive_buffers.get(archive_name, [])
+        l_layout = detect_l_archive_layout(payloads) if archive_name.lstrip("/").lower() == "l" and len(payloads) >= 26 else None
         self.table.setRowCount(len(payloads))
         for idx, blob in enumerate(payloads):
             size = len(blob)
             ext = ".empty" if size == 0 else detect_extension(blob)
-            desc = describe_archive_entry(archive_name, idx, blob, ext)
+            desc = describe_archive_entry(archive_name, idx, blob, ext, l_layout=l_layout)
             status = "Empty (keep)" if size == 0 else "Active"
 
             self.table.setItem(idx, 0, QtWidgets.QTableWidgetItem(f"{idx:02d}"))

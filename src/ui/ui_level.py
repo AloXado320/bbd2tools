@@ -211,7 +211,10 @@ class LevelEditorTab(QtWidgets.QWidget):
         resolver: BrickTilesetResolver | None,
     ) -> None:
         same_model = (level_model is self._level_model) and (level_model is not None)
-        prev_level_idx = int(self.level_combo.currentData()) if (same_model and self.level_combo.count() > 0) else 0
+        prev_level_id = None
+        if same_model:
+            cur = self._current_level()
+            prev_level_id = int(cur["level_index"]) if cur is not None else None
         prev_layer = self.layer_combo.currentData() if (same_model and self.layer_combo.count() > 0) else ("base", 0)
 
         self._jar_session = jar_session
@@ -231,14 +234,16 @@ class LevelEditorTab(QtWidgets.QWidget):
 
         self.level_combo.blockSignals(True)
         self.level_combo.clear()
+        target_idx = 0
         if level_model is not None:
-            for lvl in level_model.levels:
-                idx = lvl["level_index"]
-                self.level_combo.addItem(f"L{idx:02d} (W{lvl['world']}-S{lvl['stage']})", idx)
+            for pos, lvl in enumerate(level_model.levels):
+                idx = int(lvl["level_index"])
+                self.level_combo.addItem(f"L{idx:02d} (W{lvl['world']}-S{lvl['stage']})", pos)
+                if prev_level_id is not None and idx == prev_level_id:
+                    target_idx = pos
         self.level_combo.blockSignals(False)
 
         if self.level_combo.count() > 0:
-            target_idx = max(0, min(prev_level_idx, self.level_combo.count() - 1))
             self.level_combo.blockSignals(True)
             self.level_combo.setCurrentIndex(target_idx)
             self.level_combo.blockSignals(False)
@@ -255,7 +260,10 @@ class LevelEditorTab(QtWidgets.QWidget):
     def _current_level(self) -> dict[str, Any] | None:
         if not self._level_model or self.level_combo.count() == 0:
             return None
-        return self._level_model.levels[int(self.level_combo.currentData())]
+        pos = int(self.level_combo.currentData())
+        if 0 <= pos < len(self._level_model.levels):
+            return self._level_model.levels[pos]
+        return None
 
     def _current_history(self) -> SnapshotHistory | None:
         lvl = self._current_level()
@@ -497,7 +505,9 @@ class LevelEditorTab(QtWidgets.QWidget):
     def _max_subgrid_index(self) -> int:
         if self._level_model is None:
             return 18
-        return max(0, len(self._level_model.raw_entries) - 69)
+        if self._level_model.moving_subgrids:
+            return max(self._level_model.moving_subgrids.keys())
+        return max(0, len(self._level_model.raw_entries) - self._level_model.subgrid_start - 1)
 
     def _resolved_palette_for_world(self, world_idx: int) -> int:
         selected = self.palette_combo.currentData()
@@ -555,7 +565,7 @@ class LevelEditorTab(QtWidgets.QWidget):
             if sub_data is not None:
                 sub_grid = sub_data["grid"]
             else:
-                sub_idx = 68 + sub_id
+                sub_idx = self._level_model.subgrid_start + sub_id
                 if sub_idx < 0 or sub_idx >= len(self._level_model.raw_entries):
                     continue
                 sub_raw = self._level_model.raw_entries[sub_idx]
@@ -759,10 +769,12 @@ class LevelEditorTab(QtWidgets.QWidget):
             return
 
         tp = self._level_model.tile_px if self._level_model is not None else 10
+        sg_base = self._level_model.subgrid_start if self._level_model is not None else 68
         dlg = EventEditorDialog(
             is_new=True,
             max_subgrid_idx=self._max_subgrid_index(),
             tile_px=tp,
+            subgrid_base=sg_base,
             parent=self,
         )
         res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
@@ -793,11 +805,13 @@ class LevelEditorTab(QtWidgets.QWidget):
             return
 
         tp = self._level_model.tile_px if self._level_model is not None else 10
+        sg_base = self._level_model.subgrid_start if self._level_model is not None else 68
         dlg = EventEditorDialog(
             event_data=events[row],
             is_new=False,
             max_subgrid_idx=self._max_subgrid_index(),
             tile_px=tp,
+            subgrid_base=sg_base,
             parent=self,
         )
         res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
@@ -868,15 +882,17 @@ class LevelEditorTab(QtWidgets.QWidget):
                 raise ValueError("Imported 'base_grid' dimensions do not match 'width' and 'height'.")
 
             self._record_undo_state()
+            list_pos = int(self.level_combo.currentData())
             target_idx = int(lvl["level_index"])
             updated = copy.deepcopy(imported)
             updated["level_index"] = target_idx
-            updated["world"] = (target_idx // 8) + 1
-            updated["stage"] = (target_idx % 8) + 1
+            updated["archive_index"] = int(lvl.get("archive_index", 2 + target_idx))
+            updated["world"] = int(lvl["world"])
+            updated["stage"] = int(lvl["stage"])
             updated["width"] = width
             updated["height"] = height
 
-            self._level_model.levels[target_idx] = updated
+            self._level_model.levels[list_pos] = updated
             self._on_level_selected(self.level_combo.currentIndex())
             self.modified.emit()
             self.status_message.emit(f"Imported '{os.path.basename(in_path)}' into Level {target_idx:02d}.")

@@ -21,7 +21,7 @@ from src.ui.ui_subgrid import MovingSubgridTab
 from src.ui.ui_tileset import TilesetBlockEditorTab
 
 
-KNOWN_ARCHIVES = ("snd", "l", "s", "sm", "sb", "si", "d1")
+KNOWN_ARCHIVES = ("snd", "l", "s", "sm", "sm1", "sb", "si", "si1", "si2", "d1")
 QAction = getattr(QtGui, "QAction", None) or QtWidgets.QAction
 
 
@@ -220,19 +220,24 @@ class MainWindow(QtWidgets.QMainWindow):
         if not si_entries:
             si_entries = read_archive_bytes(self.jar_session.read_file(si_name))
         if si_entries:
+            si1_entries = self._archive_entries_ref("si1")
             self.tileset_resolver = BrickTilesetResolver(
                 si_entries=si_entries,
                 brick_attributes=self.level_model.brick_attributes,
                 brick_properties=self.level_model.brick_properties,
                 tileset_map=self.level_model.tileset_map,
                 tile_px=self.level_model.tile_px,
+                si1_entries=si1_entries,
             )
 
-    def _si_entries_ref(self) -> list[bytes] | None:
+    def _archive_entries_ref(self, logical_name: str) -> list[bytes] | None:
         if self.jar_session is None:
             return None
-        si_name = self.jar_session.resolve_name("si")
-        return self.archive_tab.archive_buffers.get(si_name) if si_name is not None else None
+        actual = self.jar_session.resolve_name(logical_name)
+        return self.archive_tab.archive_buffers.get(actual) if actual is not None else None
+
+    def _si_entries_ref(self) -> list[bytes] | None:
+        return self._archive_entries_ref("si")
 
     def _reload_level_tabs(self) -> None:
         self.level_tab.load_data(self.jar_session, self.level_model, self.tileset_resolver)
@@ -265,7 +270,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.archive_tab.archive_combo.currentText() == archive_name:
             self.archive_tab._populate_table(archive_name)
         logical = archive_name.lstrip("/").lower()
-        if logical == "si" and self.level_model is not None:
+        if logical in ("si", "si1") and self.level_model is not None:
             self._rebuild_tileset_resolver()
             self._reload_level_tabs()
         elif logical == "d1" and self.font_dialog is not None and self.font_dialog.isVisible():
@@ -283,9 +288,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._rebuild_tileset_resolver()
             self._reload_level_tabs()
             self.rules_tab.load_model(self.level_model)
-        elif logical in ("si", "sm", "sb", "d1"):
+        elif logical in ("si", "si1", "si2", "sm", "sm1", "sb", "d1"):
             self.sprite_tab.load_archives(self.archive_tab.archive_buffers)
-            if logical == "si" and self.level_model is not None:
+            if logical in ("si", "si1") and self.level_model is not None:
                 self._rebuild_tileset_resolver()
                 self._reload_level_tabs()
             elif logical == "d1" and self.font_dialog is not None and self.font_dialog.isVisible():

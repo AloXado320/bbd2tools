@@ -90,6 +90,7 @@ class EventEditorDialog(QtWidgets.QDialog):
         is_new: bool = False,
         max_subgrid_idx: int = 18,
         tile_px: int = 10,
+        subgrid_base: int = 68,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -98,11 +99,12 @@ class EventEditorDialog(QtWidgets.QDialog):
 
         self._is_new = is_new
         self._max_subgrid_idx = max(0, max_subgrid_idx)
+        self._tile_px = max(1, int(tile_px))
+        self._subgrid_base = int(subgrid_base)
         self._event = copy.deepcopy(event_data) if event_data is not None else default_event_for_type("moving_group")
 
-        self._build_ui()
         self._load_event(self._event)
-        self._tile_px = max(1, int(tile_px))
+        self._build_ui()
 
     def _make_spin(self, low: int, high: int, val: int = 0) -> QtWidgets.QSpinBox:
         sb = QtWidgets.QSpinBox()
@@ -183,8 +185,8 @@ class EventEditorDialog(QtWidgets.QDialog):
             self.mg_mode.addItem(desc, code)
 
         self.mg_subgrid = self._make_spin(0, max(32, self._max_subgrid_idx))
-        self.mg_subgrid_lbl = QtWidgets.QLabel("/l[68]")
-        self.mg_subgrid.valueChanged.connect(lambda v: self.mg_subgrid_lbl.setText(f"/l[{68 + v}]"))
+        self.mg_subgrid_lbl = QtWidgets.QLabel(f"/l[{self._subgrid_base}]")
+        self.mg_subgrid.valueChanged.connect(lambda v: self.mg_subgrid_lbl.setText(f"/l[{self._subgrid_base + v}]"))
         sub_row = QtWidgets.QHBoxLayout()
         sub_row.addWidget(self.mg_subgrid)
         sub_row.addWidget(self.mg_subgrid_lbl)
@@ -417,7 +419,7 @@ class EventEditorDialog(QtWidgets.QDialog):
             self.mg_speed.setValue(_u16_to_s16(int(params[1])))
             self.mg_damping.setValue(int(params[2]))
             self.mg_subgrid.setValue(int(params[3]))
-            self.mg_subgrid_lbl.setText(f"/l[{68 + int(params[3])}]")
+            self.mg_subgrid_lbl.setText(f"/l[{self._subgrid_base + int(params[3])}]")
             self.mg_count.setValue(int(params[4]))
             self.mg_impulse.setValue(int(params[5]))
             self.mg_spacing.setValue(_u16_to_s16(int(params[6])))

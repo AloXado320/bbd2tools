@@ -8,9 +8,10 @@ from typing import Any
 
 from Qt import QtCore, QtGui, QtWidgets
 
+from parser import read_archive_bytes
 from src.jar_io import JarSession
 from src.level_codec import LevelArchiveModel, decode_grid
-from src.sprite_loader import BrickTilesetResolver
+from src.sprite_loader import BSprite, BrickTilesetResolver
 from src.ui.event_editor import EventEditorDialog, default_event_for_type
 from src.ui.level_canvas import LevelCanvasWidget, SnapshotHistory, fallback_color_for_tile
 from src.ui.level_inspector import LevelInspectorPanel
@@ -525,15 +526,46 @@ class LevelEditorTab(QtWidgets.QWidget):
             if self._resolver is not None
             else f"bg0{(world_idx % 8) + 1}"
         )
-        if bg_name in self._world_bg_cache:
-            return self._world_bg_cache[bg_name]
-
         if self._jar_session.resolve_name(bg_name) is not None:
+            if bg_name in self._world_bg_cache:
+                return self._world_bg_cache[bg_name]
             img = QtGui.QImage.fromData(self._jar_session.read_file(bg_name), "PNG")
             pm = QtGui.QPixmap.fromImage(img)
-        else:
-            pm = QtGui.QPixmap()
-        self._world_bg_cache[bg_name] = pm
+            self._world_bg_cache[bg_name] = pm
+            return pm
+
+        # Fallback for RAZR V8 builds whose world backgrounds live in /si2[7] BSprite (frames 0 + 1)
+        cache_key = f"si2_7_w{world_idx}"
+        if cache_key in self._world_bg_cache:
+            return self._world_bg_cache[cache_key]
+
+        pm = QtGui.QPixmap()
+        si2_name = self._jar_session.resolve_name("si2")
+        if si2_name is not None:
+            try:
+                si2_entries = read_archive_bytes(self._jar_session.read_file(si2_name))
+                if len(si2_entries) > 7 and si2_entries[7]:
+                    sp = BSprite(si2_entries[7])
+                    hud_pal = 0
+                    if self._resolver is not None and 0 <= world_idx < len(self._resolver.world_configs):
+                        hud_pal = int(self._resolver.world_configs[world_idx][4])
+                    pal_idx = 3 if hud_pal == 5 else (4 if hud_pal == 7 else hud_pal)
+                    f0 = sp.render_frame(0, pal_idx, preserve_origin=True)
+                    f1 = sp.render_frame(1, pal_idx, preserve_origin=True)
+                    if not f0.isNull():
+                        cw = max(f0.width(), f1.width() if not f1.isNull() else 0)
+                        ch = max(f0.height(), 150 + (f1.height() if not f1.isNull() else 0))
+                        canvas = QtGui.QImage(cw, ch, QtGui.QImage.Format_ARGB32)
+                        canvas.fill(0xFF000000)
+                        p = QtGui.QPainter(canvas)
+                        p.drawImage(0, 0, f0)
+                        if not f1.isNull():
+                            p.drawImage(0, 150, f1)
+                        p.end()
+                        pm = QtGui.QPixmap.fromImage(canvas)
+            except Exception:
+                pm = QtGui.QPixmap()
+        self._world_bg_cache[cache_key] = pm
         return pm
 
     def _build_moving_group_overlays(self, lvl: dict[str, Any]) -> list[tuple[float, float, int, int, int]]:

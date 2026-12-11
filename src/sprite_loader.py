@@ -1703,6 +1703,11 @@ class BrickTilesetResolver:
             elif tag == 6 and len(vals) >= 5:
                 self.world_configs.append(vals)
 
+        self._si1_base_offset: int = 19
+        if si1_entries is not None:
+            si1_0_valid = len(si1_entries) > 0 and bool(si1_entries[0]) and is_valid_bsprite(si1_entries[0])
+            if si1_0_valid and (len(si1_entries) <= 22 or self.tile_px >= 10):
+                self._si1_base_offset = 20
         self.si_overlay_base, self.si_switch_entry = self._detect_si_overlay_layout()
         self._patch_lookup: dict[int, tuple[int, int]] = {}
         self._build_patch_lookup()
@@ -1742,11 +1747,11 @@ class BrickTilesetResolver:
         return self.get_si_sprite(self.si_switch_entry)
 
     def resolve_si_source(self, entry_idx: int) -> tuple[str, int]:
-        """Resolve logical /si index across single /si or split /si + /si1 archives (e.g. N80)."""
+        """Resolve logical /si index across single /si or split /si + /si1 archives (N80 / RAZR V8)."""
         if 0 <= entry_idx < len(self._si_entries):
             return ("si", entry_idx)
-        if self._si1_entries is not None and entry_idx >= 19:
-            si1_idx = entry_idx - 19
+        if self._si1_entries is not None and entry_idx >= self._si1_base_offset:
+            si1_idx = entry_idx - self._si1_base_offset
             if 0 <= si1_idx < len(self._si1_entries):
                 return ("si1", si1_idx)
         return ("si", entry_idx)

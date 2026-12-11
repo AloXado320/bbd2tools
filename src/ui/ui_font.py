@@ -9,8 +9,8 @@ from Qt import QtCore, QtGui, QtWidgets
 from src.sprite_loader import BSprite, detect_alpha_map_index, is_valid_bsprite
 
 
-FONT_GLYPH_MAP_ENTRY = 15
-PRIMARY_FONT_ENTRIES = (2, 3)
+FONT_GLYPH_MAP_CANDIDATES = (15, 14)
+PRIMARY_FONT_ENTRIES = (1, 2, 3)
 
 
 def _event_xy(event) -> tuple[int, int]:
@@ -267,6 +267,7 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
 
         self._archive_buffers: dict[str, list[bytes]] = {}
         self._d1_name: str = ""
+        self._glyph_map_entry: int = 15
         self._glyph_map: bytearray = bytearray()
         self._font_sprite: BSprite | None = None
         self._icon_cache: dict[int, QtGui.QIcon] = {}
@@ -415,8 +416,11 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
 
         if self._d1_name:
             entries = buffers[self._d1_name]
-            if len(entries) > FONT_GLYPH_MAP_ENTRY and entries[FONT_GLYPH_MAP_ENTRY]:
-                self._glyph_map = bytearray(entries[FONT_GLYPH_MAP_ENTRY])
+            for cand_idx in FONT_GLYPH_MAP_CANDIDATES:
+                if len(entries) > cand_idx and entries[cand_idx] and not is_valid_bsprite(entries[cand_idx]):
+                    self._glyph_map_entry = cand_idx
+                    self._glyph_map = bytearray(entries[cand_idx])
+                    break
 
             num_banks = max(1, math.ceil(len(self._glyph_map) / 256)) if self._glyph_map else 0
             for b_idx in range(num_banks):
@@ -455,14 +459,14 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
 
     def _update_info_label(self) -> None:
         if not self._glyph_map:
-            self.lbl_info.setText("No /d1[15] glyph map found.")
+            self.lbl_info.setText("No /d1 glyph map found.")
             return
         if self._font_sprite is None:
-            self.lbl_info.setText(f"{self._d1_name}[{FONT_GLYPH_MAP_ENTRY}] ({len(self._glyph_map)}B)")
+            self.lbl_info.setText(f"{self._d1_name}[{self._glyph_map_entry}] ({len(self._glyph_map)}B)")
             return
         sp = self._font_sprite
         self.lbl_info.setText(
-            f"d1[15]: {len(self._glyph_map)}B | F:{len(sp.frame_fmod_count)} FM:{len(sp.fmod_id)} M:{sp.num_modules}"
+            f"d1[{self._glyph_map_entry}]: {len(self._glyph_map)}B | F:{len(sp.frame_fmod_count)} FM:{len(sp.fmod_id)} M:{sp.num_modules}"
         )
 
     def _on_font_changed(self, _: int) -> None:
@@ -607,8 +611,8 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
         if not self._d1_name or not self._glyph_map:
             return
         new_bytes = bytes(self._glyph_map)
-        self._archive_buffers[self._d1_name][FONT_GLYPH_MAP_ENTRY] = new_bytes
-        self.glyph_map_modified.emit(self._d1_name, FONT_GLYPH_MAP_ENTRY, new_bytes)
+        self._archive_buffers[self._d1_name][self._glyph_map_entry] = new_bytes
+        self.glyph_map_modified.emit(self._d1_name, self._glyph_map_entry, new_bytes)
         self.status_message.emit(reason)
 
     def _set_row_glyph(self, row: int, new_glyph: int) -> None:

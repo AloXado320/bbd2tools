@@ -97,8 +97,6 @@ class LevelCanvasWidget(QtWidgets.QWidget):
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
-        self.scale_factor: int = 1
-        self.cell_size: int = 10
         self.grid: list[list[int]] = []
         self.events: list[dict[str, Any]] = []
         self.moving_overlays: list[tuple[float, float, int, int, int]] = []
@@ -144,7 +142,10 @@ class LevelCanvasWidget(QtWidgets.QWidget):
     def _update_canvas_size(self) -> None:
         height = len(self.grid)
         width = len(self.grid[0]) if height > 0 else 0
-        self.setMinimumSize(max(230, width * self.cell_size + 2), max(200, height * self.cell_size + 2))
+        if width > 0 and height > 0:
+            self.setMinimumSize(width * self.cell_size + 2, height * self.cell_size + 2)
+        else:
+            self.setMinimumSize(230, 200)
         self.resize(self.minimumSize())
 
     def set_level_view(
@@ -432,7 +433,7 @@ class LevelCanvasWidget(QtWidgets.QWidget):
             crop_w = min(bg_w, width * self.tile_px)
             crop_h = min(bg_h, height * self.tile_px)
             crop_x = max(0, (bg_w - crop_w) // 2)
-            crop_y = 1 if bg_h > crop_h else 0
+            crop_y = 11 if (self.tile_px == 5 and bg_h >= crop_h + 11) else (1 if bg_h > crop_h else 0)
             if crop_w > 0 and crop_h > 0:
                 painter.drawPixmap(0, 0, target_w, target_h, self.bg_pixmap, crop_x, crop_y, crop_w, crop_h)
 

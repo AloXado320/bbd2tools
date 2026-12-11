@@ -486,6 +486,8 @@ def detect_tile_px_from_l_entries(entries: list[bytes]) -> int:
         return 13
     if sample and all(c % 7 == 0 for c in sample) and not all(c % 10 == 0 for c in sample):
         return 7
+    if sample and all(c % 5 == 0 for c in sample) and not all(c % 10 == 0 for c in sample):
+        return 5
     return 10
 
 

@@ -142,7 +142,7 @@ def is_valid_bsprite(raw: bytes) -> bool:
 
 
 def detect_tile_px_from_si(si_entries: list[bytes] | None) -> int:
-    """Auto-detect brick cell pixel size from /si[8] modules (10 for 240x320, 20 for 480x800)."""
+    """Auto-detect brick cell pixel size from /si[8] modules (5, 7, 10, 13, 15, 20)."""
     if not si_entries or len(si_entries) <= SI_BRICK_TILESET_ENTRY or not si_entries[SI_BRICK_TILESET_ENTRY]:
         return 10
     try:
@@ -152,7 +152,7 @@ def detect_tile_px_from_si(si_entries: list[bytes] | None) -> int:
 
     counts: dict[int, int] = {}
     for w, h in zip(sp.mod_w, sp.mod_h):
-        if w == h and 6 <= w <= 40:
+        if w == h and 4 <= w <= 40:
             counts[w] = counts.get(w, 0) + 1
     if counts:
         return max(counts.items(), key=lambda kv: kv[1])[0]

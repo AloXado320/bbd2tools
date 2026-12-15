@@ -1793,16 +1793,19 @@ class BrickTilesetResolver:
         tileset_map: dict[str, Any] | None,
         tile_px: int | None = None,
         si1_entries: list[bytes] | None = None,
+        class_profile: Any | None = None,
     ) -> None:
         self._si_entries = si_entries
         self._si1_entries = si1_entries
         self._si_sprites: dict[tuple[str, int], BSprite | None] = {}
+        self._class_profile = class_profile
 
         base_sprite = self.get_si_sprite(SI_BRICK_TILESET_ENTRY)
         if base_sprite is None:
             raise ValueError(f"Missing brick tileset sprite at /si[{SI_BRICK_TILESET_ENTRY}].")
         self.sprite: BSprite = base_sprite
-        self.tile_px: int = tile_px if tile_px is not None else detect_tile_px_from_si(si_entries)
+        prof_tp = getattr(class_profile, "tile_px", None) if class_profile is not None else None
+        self.tile_px: int = tile_px if tile_px is not None else (prof_tp if prof_tp is not None else detect_tile_px_from_si(si_entries))
 
         self.attrs_by_id: dict[int, dict[str, int]] = {
             int(item["tile_id"]): item for item in brick_attributes

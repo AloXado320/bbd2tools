@@ -5,6 +5,7 @@ import traceback
 
 from Qt import QtGui, QtWidgets
 
+from src.class_analyzer import GameClassProfile, analyze_jar_session
 from parser import read_archive_bytes, write_archive_bytes
 from src.jar_io import JarSession
 from src.level_codec import LevelArchiveModel, decode_levels_bytes, encode_levels_bytes
@@ -36,6 +37,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setAcceptDrops(True)
 
         self.jar_session: JarSession | None = None
+        self.class_profile: GameClassProfile | None = None
         self.level_model: LevelArchiveModel | None = None
         self.tileset_resolver: BrickTilesetResolver | None = None
         self.font_dialog: FontGlyphMapDialog | None = None
@@ -259,6 +261,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 tileset_map=self.level_model.tileset_map,
                 tile_px=self.level_model.tile_px,
                 si1_entries=si1_entries,
+                class_profile=self.class_profile,
             )
 
     def _archive_entries_ref(self, logical_name: str) -> list[bytes] | None:
@@ -325,7 +328,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if logical == "l":
             si_tile_px = detect_tile_px_from_si(self._si_entries_ref())
-            self.level_model = decode_levels_bytes(write_archive_bytes(payloads), tile_px=si_tile_px)
+            self.level_model = decode_levels_bytes(
+                self.jar_session.read_file(l_name),
+                tile_px=detected_tile_px,
+                class_profile=self.class_profile,
+            )
             self._rebuild_tileset_resolver()
             self._reload_level_tabs()
             self.rules_tab.load_model(self.level_model)
@@ -354,6 +361,12 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             session = JarSession(path)
             self.jar_session = session
+
+            stage = "Analyzing .class bytecode"
+            try:
+                self.class_profile = analyze_jar_session(self.jar_session)
+            except Exception:
+                self.class_profile = None
 
             buffers: dict[str, list[bytes]] = {}
             for name in KNOWN_ARCHIVES:

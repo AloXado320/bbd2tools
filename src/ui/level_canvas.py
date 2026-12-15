@@ -104,6 +104,7 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         self.tileset_resolver: BrickTilesetResolver | None = None
         self.active_palette: int = 0
         self.bg_pixmap: QtGui.QPixmap = QtGui.QPixmap()
+        self.bg_crop_override: tuple[int, int] | None = None
         self.show_background: bool = True
         self.show_moving_groups: bool = True
         self.show_event_guides: bool = True
@@ -157,6 +158,7 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         bg_pixmap: QtGui.QPixmap | None = None,
         palette_idx: int = 0,
         moving_overlays: list[tuple[float, float, int, int, int]] | None = None,
+        bg_crop_offset: tuple[int, int] | None = None,
     ) -> None:
         self.grid = grid
         self.events = events
@@ -165,6 +167,7 @@ class LevelCanvasWidget(QtWidgets.QWidget):
         self.tile_px = resolver.tile_px if resolver is not None else 10
         self.cell_size = self.tile_px * self.scale_factor
         self.bg_pixmap = bg_pixmap if bg_pixmap is not None else QtGui.QPixmap()
+        self.bg_crop_override = bg_crop_offset
         self.active_palette = palette_idx
         self.moving_overlays = moving_overlays if moving_overlays is not None else []
         self._last_stamp_rect = None
@@ -432,17 +435,21 @@ class LevelCanvasWidget(QtWidgets.QWidget):
             bg_h = self.bg_pixmap.height()
             crop_w = min(bg_w, width * self.tile_px)
             crop_h = min(bg_h, height * self.tile_px)
-            crop_x = max(0, (bg_w - crop_w) // 2)
-            if self.tile_px == 4 and bg_h >= 120:
-                crop_y = 15
-            elif self.tile_px == 4 and bg_h >= crop_h + 3:
-                crop_y = 3
-            elif self.tile_px == 5 and bg_h >= 155:
-                crop_y = 21
-            elif self.tile_px == 5 and bg_h >= crop_h + 11:
-                crop_y = 11
+            if self.bg_crop_override is not None:
+                crop_x = min(max(0, self.bg_crop_override[0]), max(0, bg_w - crop_w))
+                crop_y = min(max(0, self.bg_crop_override[1]), max(0, bg_h - crop_h))
             else:
-                crop_y = 1 if bg_h > crop_h else 0
+                crop_x = max(0, (bg_w - crop_w) // 2)
+                if self.tile_px == 4 and bg_h >= 120:
+                    crop_y = 15
+                elif self.tile_px == 4 and bg_h >= crop_h + 3:
+                    crop_y = 3
+                elif self.tile_px == 5 and bg_h >= 155:
+                    crop_y = 21
+                elif self.tile_px == 5 and bg_h >= crop_h + 11:
+                    crop_y = 11
+                else:
+                    crop_y = 1 if bg_h > crop_h else 0
             if crop_w > 0 and crop_h > 0:
                 painter.drawPixmap(0, 0, target_w, target_h, self.bg_pixmap, crop_x, crop_y, crop_w, crop_h)
 

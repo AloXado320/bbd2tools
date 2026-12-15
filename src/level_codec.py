@@ -91,9 +91,34 @@ def _is_plain_grid_entry(raw: bytes) -> bool:
     return len(raw) >= 4 and raw[0] > 0 and raw[1] > 0 and len(raw) == 4 + raw[0] * raw[1]
 
 
-def detect_l_archive_layout(entries: list[bytes]) -> dict[str, int]:
+def detect_l_archive_layout(entries: list[bytes], class_profile: Any | None = None) -> dict[str, int]:
     """Auto-detect /l entry indices (standard 91-entry, N80 83-entry, and SGHE250i Lite layouts)."""
     n = len(entries)
+
+    if (
+        class_profile is not None
+        and getattr(class_profile, "l_campaign_start", None) is not None
+        and getattr(class_profile, "l_tileset_index", None) is not None
+    ):
+        c_start = int(class_profile.l_campaign_start)
+        ts_idx = int(class_profile.l_tileset_index)
+        has_sub = bool(getattr(class_profile, "l_has_subgrids", False))
+        sub_start = int(class_profile.l_subgrid_start) if (has_sub and class_profile.l_subgrid_start is not None) else (ts_idx + 1)
+        extras = list(getattr(class_profile, "l_extra_mode_entries", []))
+        extra_start = min(extras) if extras else (sub_start + 19 if has_sub else n)
+        sub_end = extra_start if has_sub else sub_start
+        spw = int(class_profile.l_stages_per_world) if getattr(class_profile, "l_stages_per_world", None) in (7, 8) else (7 if ts_idx <= 60 or c_start > 2 else 8)
+        c_end = (c_start + CAMPAIGN_LEVEL_COUNT) if (spw == 8 and ts_idx == TILESET_MAP_INDEX and c_start == 2) else ts_idx
+        if 0 <= ts_idx < n and 0 <= c_start < ts_idx:
+            return {
+                "campaign_start": c_start,
+                "campaign_end": c_end,
+                "tileset_index": ts_idx,
+                "subgrid_start": sub_start,
+                "subgrid_end": min(n, sub_end),
+                "extra_mode_start": extra_start,
+                "stages_per_world": spw,
+            }
 
     # Lite 128x160 layout (e.g. sghe250i): /l[2] is a tag-11 config table, levels start at /l[13], tileset at /l[80]
     if (
@@ -697,15 +722,20 @@ def encode_tileset_entry(data: dict[str, Any]) -> bytes:
     return bytes(out)
 
 
-def decode_levels_bytes(raw_l_archive: bytes, tile_px: int | None = None) -> LevelArchiveModel:
+def decode_levels_bytes(
+    raw_l_archive: bytes,
+    tile_px: int | None = None,
+    class_profile: Any | None = None,
+) -> LevelArchiveModel:
     """Decode an in-memory /l archive into a structured LevelArchiveModel (handles sparse N80 & full builds)."""
     entries = read_archive_bytes(raw_l_archive)
     if len(entries) < 26:
         raise ValueError(f"Expected at least 26 entries in /l archive, got {len(entries)}.")
 
-    layout = detect_l_archive_layout(entries)
+    layout = detect_l_archive_layout(entries, class_profile=class_profile)
     campaign_start = layout.get("campaign_start", CAMPAIGN_START_INDEX)
-    resolved_tile_px = tile_px if tile_px is not None else detect_tile_px_from_l_entries(entries)
+    prof_tp = getattr(class_profile, "tile_px", None) if class_profile is not None else None
+    resolved_tile_px = tile_px if tile_px is not None else (prof_tp if prof_tp is not None else detect_tile_px_from_l_entries(entries))
 
     brick_attrs = decode_brick_attributes(entries[0]) if entries[0] else []
     brick_props = decode_brick_properties(entries[1]) if entries[1] else []

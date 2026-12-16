@@ -9,7 +9,7 @@ from Qt import QtCore, QtGui, QtWidgets
 from src.sprite_loader import BSprite, detect_alpha_map_index, is_valid_bsprite
 
 
-FONT_GLYPH_MAP_CANDIDATES = (15, 14, 12)
+FONT_GLYPH_MAP_CANDIDATES = (15, 14, 13, 12)
 PRIMARY_FONT_ENTRIES = (1, 2, 3)
 
 
@@ -261,7 +261,7 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Font Glyph Map Editor (/d1[15])")
+        self.setWindowTitle("Font Glyph Map Editor")
         self.setMinimumSize(700, 500)
         self.resize(780, 560)
 
@@ -388,7 +388,7 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
         prev_layout.addWidget(self.text_preview)
         layout.addWidget(prev_box)
 
-    def load_archives(self, buffers: dict[str, list[bytes]]) -> None:
+    def load_archives(self, buffers: dict[str, list[bytes]], class_profile: Any | None = None) -> None:
         self._archive_buffers = buffers
         self._d1_name = ""
         self._glyph_map = bytearray()
@@ -416,11 +416,20 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
 
         if self._d1_name:
             entries = buffers[self._d1_name]
-            for cand_idx in FONT_GLYPH_MAP_CANDIDATES:
+            prof_glyph = getattr(class_profile, "glyph_map_entry", None) if class_profile is not None else None
+            candidates = ([int(prof_glyph)] if prof_glyph is not None else []) + [
+                c for c in FONT_GLYPH_MAP_CANDIDATES if c != prof_glyph
+            ]
+            for cand_idx in candidates:
                 if len(entries) > cand_idx and entries[cand_idx] and not is_valid_bsprite(entries[cand_idx]):
                     self._glyph_map_entry = cand_idx
                     self._glyph_map = bytearray(entries[cand_idx])
                     break
+
+            if self._glyph_map:
+                self.setWindowTitle(f"Font Glyph Map Editor (/{self._d1_name.lstrip('/')}[{self._glyph_map_entry}])")
+            else:
+                self.setWindowTitle("Font Glyph Map Editor")
 
             num_banks = max(1, math.ceil(len(self._glyph_map) / 256)) if self._glyph_map else 0
             for b_idx in range(num_banks):
@@ -428,9 +437,9 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
                 end = min(len(self._glyph_map) - 1, start + 255)
                 self.bank_combo.addItem(f"B{b_idx} ({start}..{end})", b_idx)
 
-            ordered_indices = list(PRIMARY_FONT_ENTRIES) + [
-                i for i in range(len(entries)) if i not in PRIMARY_FONT_ENTRIES
-            ]
+            prof_fonts = list(getattr(class_profile, "font_entries", ()) or ()) if class_profile is not None else []
+            priority = list(dict.fromkeys([int(i) for i in prof_fonts] + list(PRIMARY_FONT_ENTRIES)))
+            ordered_indices = priority + [i for i in range(len(entries)) if i not in priority]
             for idx in ordered_indices:
                 if idx >= len(entries) or not entries[idx] or not is_valid_bsprite(entries[idx]):
                     continue
@@ -631,7 +640,9 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
 
         self.glyph_picker.set_selected_glyph(new_glyph)
         self._refresh_text_preview()
-        self._commit_glyph_map(f"Mapped 0x{abs_idx:02X} ({abs_idx}) -> glyph #{new_glyph} in /d1[15].")
+        self._commit_glyph_map(
+            f"Mapped 0x{abs_idx:02X} ({abs_idx}) -> glyph #{new_glyph} in /{self._d1_name.lstrip('/')}[{self._glyph_map_entry}]."
+        )
 
     def _on_table_item_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
         if item.column() != 2:
@@ -679,17 +690,20 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
 
     def action_export_json(self) -> None:
         if not self._glyph_map:
-            QtWidgets.QMessageBox.information(self, "No Glyph Map", "Open a JAR file with /d1[15] first.")
+            QtWidgets.QMessageBox.information(self, "No Glyph Map", "Open a JAR file with a font glyph map first.")
             return
         out_path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Export Font Glyph Map JSON", "font_glyph_map_d1_15.json", "JSON Files (*.json)"
+            self,
+            "Export Font Glyph Map JSON",
+            f"font_glyph_map_d1_{self._glyph_map_entry}.json",
+            "JSON Files (*.json)",
         )
         if not out_path:
             return
         try:
             payload = {
                 "archive": self._d1_name or "d1",
-                "entry": FONT_GLYPH_MAP_ENTRY,
+                "entry": self._glyph_map_entry,
                 "length": len(self._glyph_map),
                 "map": list(self._glyph_map),
             }
@@ -701,7 +715,7 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
 
     def action_import_json(self) -> None:
         if not self._glyph_map:
-            QtWidgets.QMessageBox.information(self, "No Glyph Map", "Open a JAR file with /d1[15] first.")
+            QtWidgets.QMessageBox.information(self, "No Glyph Map", "Open a JAR file with a font glyph map first.")
             return
         in_path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "Import Font Glyph Map JSON", "", "JSON Files (*.json);;All Files (*)"

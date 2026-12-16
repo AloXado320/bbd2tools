@@ -86,10 +86,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         tools_menu = menu_bar.addMenu("&Tools")
 
-        font_map_act = QAction("&Font Glyph Map (/d1[15])...", self)
-        font_map_act.setShortcut("Ctrl+G")
-        font_map_act.triggered.connect(self.action_open_font_map)
-        tools_menu.addAction(font_map_act)
+        self.font_map_act = QAction("&Font Glyph Map...", self)
+        self.font_map_act.setShortcut("Ctrl+G")
+        self.font_map_act.triggered.connect(self.action_open_font_map)
+        tools_menu.addAction(self.font_map_act)
 
     def _build_ui(self) -> None:
         self.tabs = QtWidgets.QTabWidget()
@@ -211,10 +211,18 @@ class MainWindow(QtWidgets.QMainWindow):
             self.font_dialog = FontGlyphMapDialog(self)
             self.font_dialog.glyph_map_modified.connect(self._on_glyph_map_modified)
             self.font_dialog.status_message.connect(self.statusBar().showMessage)
-        self.font_dialog.load_archives(self.archive_tab.archive_buffers)
+        self.font_dialog.load_archives(self.archive_tab.archive_buffers, class_profile=self.class_profile)
         self.font_dialog.show()
         self.font_dialog.raise_()
         self.font_dialog.activateWindow()
+
+    def _update_font_menu_label(self) -> None:
+        prof = self.class_profile
+        if prof is not None and getattr(prof, "glyph_map_entry", None) is not None:
+            arch = getattr(prof, "font_archive", None) or "d1"
+            self.font_map_act.setText(f"&Font Glyph Map (/{arch}[{prof.glyph_map_entry}])...")
+        else:
+            self.font_map_act.setText("&Font Glyph Map...")
 
     def _mark_dirty(self) -> None:
         self.dirty = True
@@ -388,8 +396,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.archive_tab.load_archives(buffers)
             self.sprite_tab.load_archives(buffers)
             self.images_tab.load_jar(session)
+            self._update_font_menu_label()
             if self.font_dialog is not None and self.font_dialog.isVisible():
-                self.font_dialog.load_archives(buffers)
+                self.font_dialog.load_archives(buffers, class_profile=self.class_profile)
 
             if session.resolve_name("l") is not None:
                 stage = "Decoding levels archive '/l'"

@@ -502,8 +502,8 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
 
         # Left: Filter combo + Block list
-        left_box = QtWidgets.QGroupBox("Blocks (/l[1] + /l[67])")
-        left_layout = QtWidgets.QVBoxLayout(left_box)
+        self.left_box = QtWidgets.QGroupBox("Blocks (/l[1] + /l[67])")
+        left_layout = QtWidgets.QVBoxLayout(self.left_box)
         left_layout.setContentsMargins(4, 6, 4, 4)
         left_layout.setSpacing(4)
 
@@ -517,7 +517,7 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         self.block_list.setIconSize(QtCore.QSize(32, 20))
         self.block_list.currentItemChanged.connect(self._on_block_selected)
         left_layout.addWidget(self.block_list, 1)
-        splitter.addWidget(left_box)
+        splitter.addWidget(self.left_box)
 
         # Center: Pixel editor canvas
         scroll = QtWidgets.QScrollArea()
@@ -647,6 +647,9 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             self.lbl_overlay.setText(f"Ov /si (+{ov_base}):")
         else:
             self.lbl_overlay.setText("Ov /si (+20):")
+
+        ts_idx = getattr(level_model, "tileset_index", 67) if level_model is not None else 67
+        self.left_box.setTitle(f"Blocks (/l[1] + /l[{ts_idx}])")
 
         self._populate_hp_tiers()
         self._refresh_palette_picker()
@@ -1455,6 +1458,7 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
 
         anchor_tid = tile_ids[0]
         self._selected_tile_id = anchor_tid
+        ts_idx = getattr(self._level_model, "tileset_index", 67)
         self._commit_si_sprite_now(
-            f"Created new block #{anchor_tid:03d} (M:{mat} V:{var}, {pw}x{ph} tiles) in /l[0], /l[1], /l[67], /si[8]."
+            f"Created new block #{anchor_tid:03d} (M:{mat} V:{var}, {pw}x{ph} tiles) in /l[0], /l[1], /l[{ts_idx}], /si[8]."
         )

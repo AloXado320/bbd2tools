@@ -22,7 +22,7 @@ from src.ui.ui_subgrid import MovingSubgridTab
 from src.ui.ui_tileset import TilesetBlockEditorTab
 
 
-KNOWN_ARCHIVES = ("snd", "l", "s", "sm", "sm1", "smap1", "smap2", "sb", "si", "si1", "si2", "d1", "d2", "dF")
+KNOWN_ARCHIVES = ("snd", "l", "s", "sm", "sm1", "smap1", "smap2", "sb", "si", "si1", "si2", "bg", "d1", "d2", "dF")
 QAction = getattr(QtGui, "QAction", None) or QtWidgets.QAction
 
 
@@ -317,6 +317,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if logical in ("si", "si1") and self.level_model is not None:
             self._rebuild_tileset_resolver()
             self._reload_level_tabs()
+        elif logical in ("bg", "si2"):
+            payloads = self.archive_tab.archive_buffers.get(archive_name)
+            if self.jar_session is not None and payloads is not None:
+                self.jar_session.write_file(archive_name, write_archive_bytes(payloads))
+            self.level_tab.refresh_backgrounds()
         elif logical in ("d1", "df") and self.font_dialog is not None and self.font_dialog.isVisible():
             self.font_dialog.load_archives(self.archive_tab.archive_buffers)
 
@@ -336,11 +341,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self._rebuild_tileset_resolver()
             self._reload_level_tabs()
             self.rules_tab.load_model(self.level_model)
-        elif logical in ("si", "si1", "si2", "sm", "sm1", "smap1", "smap2", "sb", "d1", "d2", "df"):
+        elif logical in ("bg", "si", "si1", "si2", "sm", "sm1", "smap1", "smap2", "sb", "d1", "d2", "df"):
             self.sprite_tab.load_archives(self.archive_tab.archive_buffers)
             if logical in ("si", "si1") and self.level_model is not None:
                 self._rebuild_tileset_resolver()
                 self._reload_level_tabs()
+            elif logical in ("bg", "si2"):
+                if self.jar_session is not None:
+                    self.jar_session.write_file(archive_name, write_archive_bytes(payloads))
+                self.level_tab.refresh_backgrounds()
             elif logical in ("d1", "df") and self.font_dialog is not None and self.font_dialog.isVisible():
                 self.font_dialog.load_archives(self.archive_tab.archive_buffers)
         elif logical == "s":

@@ -21,6 +21,12 @@ class LevelPalettePanel(QtWidgets.QGroupBox):
         self._active_tile_id: int = 0
         self._stamp_w: int = 1
         self._stamp_h: int = 1
+        self._last_populate_args: tuple[
+            LevelArchiveModel,
+            BrickTilesetResolver | None,
+            int,
+            Callable[[int, dict[int, dict[str, int]]], QtGui.QColor],
+        ] | None = None
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(4, 6, 4, 4)
@@ -48,6 +54,12 @@ class LevelPalettePanel(QtWidgets.QGroupBox):
 
         layout.addLayout(stamp_row)
 
+        self.chk_hide_empty = QtWidgets.QCheckBox("Hide empty blocks")
+        self.chk_hide_empty.setChecked(True)
+        self.chk_hide_empty.setToolTip("Hide blocks that have no sprite graphics in /si[8]")
+        self.chk_hide_empty.toggled.connect(self._on_hide_empty_toggled)
+        layout.addWidget(self.chk_hide_empty)
+
         self.list_widget = QtWidgets.QListWidget()
         self.list_widget.setIconSize(QtCore.QSize(32, 20))
         self.list_widget.currentItemChanged.connect(self._on_item_changed)
@@ -60,6 +72,7 @@ class LevelPalettePanel(QtWidgets.QGroupBox):
         palette_idx: int,
         fallback_color_fn: Callable[[int, dict[int, dict[str, int]]], QtGui.QColor],
     ) -> None:
+        self._last_populate_args = (level_model, resolver, palette_idx, fallback_color_fn)
         self._resolver = resolver
         attrs_map = {int(a["tile_id"]): a for a in level_model.brick_attributes}
         prev_tile = self._active_tile_id
@@ -93,6 +106,8 @@ class LevelPalettePanel(QtWidgets.QGroupBox):
                 _, _, def_w, _, _, def_h = resolver.get_stamp_constraints(tile_id)
                 size_tag = resolver.get_size_mode_label(tile_id)
                 pm = resolver.get_brick_pixmap(tile_id, def_w, def_h, palette_idx)
+                if self.chk_hide_empty.isChecked() and pm.isNull():
+                    continue
 
             item = QtWidgets.QListWidgetItem(f"[{tile_id:03d}] M:{mat} V:{var} ({size_tag})")
             item.setData(QtCore.Qt.UserRole, tile_id)
@@ -177,3 +192,7 @@ class LevelPalettePanel(QtWidgets.QGroupBox):
         self._stamp_w = self.spin_w.value()
         self._stamp_h = self.spin_h.value()
         self.brush_changed.emit(self._active_tile_id, self._stamp_w, self._stamp_h)
+
+    def _on_hide_empty_toggled(self, _: bool) -> None:
+        if self._last_populate_args is not None:
+            self.populate(*self._last_populate_args)

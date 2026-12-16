@@ -1164,6 +1164,7 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             overlay_image=ov_img,
             overlay_offset=ov_off,
             has_content=True,
+            tile_px=tp,
         )
         self._schedule_si_sync()
 

@@ -257,6 +257,7 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
     """Non-modal visual editor for /d1[15] (Font Glyph Map d.a[]) with /d1[2..3] preview."""
 
     glyph_map_modified = QtCore.Signal(str, int, bytes)
+    open_sprite_requested = QtCore.Signal(str, int, str, int)  # (archive, entry_idx, view_mode, item_idx)
     status_message = QtCore.Signal(str)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
@@ -288,6 +289,12 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
         self.font_combo.setMinimumWidth(140)
         self.font_combo.currentIndexChanged.connect(self._on_font_changed)
         row1.addWidget(self.font_combo)
+
+        self.btn_edit_font = QtWidgets.QPushButton("Edit in Sprites ->")
+        self.btn_edit_font.setEnabled(False)
+        self.btn_edit_font.setToolTip("Open the selected font BSprite in the Sprites tab")
+        self.btn_edit_font.clicked.connect(self._on_edit_font_clicked)
+        row1.addWidget(self.btn_edit_font)
 
         row1.addWidget(QtWidgets.QLabel("Pal:"))
         self.palette_combo = QtWidgets.QComboBox()
@@ -452,6 +459,7 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
         if self.font_combo.count() > 0:
             self._on_font_changed(0)
         else:
+            self.btn_edit_font.setEnabled(False)
             self._update_info_label()
             self._populate_table()
             self.glyph_picker.set_font(None, 0, "fmods")
@@ -481,6 +489,7 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
     def _on_font_changed(self, _: int) -> None:
         if self.font_combo.count() == 0:
             self._font_sprite = None
+            self.btn_edit_font.setEnabled(False)
             return
 
         arch_name, entry_idx = self.font_combo.currentData()
@@ -491,10 +500,12 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
             if alpha_idx is not None:
                 sp.set_alpha_map(entries[alpha_idx])
         except Exception as exc:
+            self.btn_edit_font.setEnabled(False)
             self.status_message.emit(f"Could not parse {arch_name}[{entry_idx}]: {exc}")
             return
 
         self._font_sprite = sp
+        self.btn_edit_font.setEnabled(True)
 
         self.palette_combo.blockSignals(True)
         self.palette_combo.clear()
@@ -512,6 +523,23 @@ class FontGlyphMapDialog(QtWidgets.QDialog):
 
         self._update_info_label()
         self._on_display_options_changed(0)
+
+    def _on_edit_font_clicked(self) -> None:
+        if self.font_combo.count() == 0 or self._font_sprite is None:
+            return
+        arch_name, entry_idx = self.font_combo.currentData()
+        src_mode = self._current_src_mode()
+        view_mode = "Frames" if src_mode == "frames" else "Modules"
+
+        item_idx = 0
+        row = self.table.currentRow()
+        abs_idx = self._current_bank_idx() * 256 + row
+        if src_mode in ("modules", "frames") and row >= 0 and 0 <= abs_idx < len(self._glyph_map):
+            g_idx = int(self._glyph_map[abs_idx])
+            if 0 <= g_idx < 255:
+                item_idx = g_idx
+
+        self.open_sprite_requested.emit(arch_name.lstrip("/"), int(entry_idx), view_mode, item_idx)
 
     def _on_display_options_changed(self, _: int) -> None:
         self._icon_cache.clear()

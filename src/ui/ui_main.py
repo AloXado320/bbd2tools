@@ -210,6 +210,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.font_dialog is None:
             self.font_dialog = FontGlyphMapDialog(self)
             self.font_dialog.glyph_map_modified.connect(self._on_glyph_map_modified)
+            self.font_dialog.open_sprite_requested.connect(self._on_open_sprite_requested)
             self.font_dialog.status_message.connect(self.statusBar().showMessage)
         self.font_dialog.load_archives(self.archive_tab.archive_buffers, class_profile=self.class_profile)
         self.font_dialog.show()

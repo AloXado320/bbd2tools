@@ -574,9 +574,23 @@ class LevelEditorTab(QtWidgets.QWidget):
                     bg_entries = read_archive_bytes(self._jar_session.read_file(bg_arch))
                     if bg_entries and bg_entries[0]:
                         sp = BSprite(bg_entries[0])
-                        img = sp.render_frame(0, 0, preserve_origin=True)
-                        if not img.isNull():
-                            pm = QtGui.QPixmap.fromImage(img)
+                        if sp.num_modules >= 2 and 0 < sp.mod_w[0] <= 64:
+                            half_w = sp.mod_w[0]
+                            row_h = sp.mod_h[0]
+                            canvas = QtGui.QImage(half_w * 2, 103, QtGui.QImage.Format_ARGB32)
+                            canvas.fill(0x00000000)
+                            p = QtGui.QPainter(canvas)
+                            for idx in range(2):
+                                m_img = sp.get_module_image(idx, 0)
+                                if not m_img.isNull():
+                                    p.drawImage(0, idx * row_h, m_img)
+                                    p.drawImage(half_w, idx * row_h, m_img.mirrored(True, False))
+                            p.end()
+                            pm = QtGui.QPixmap.fromImage(canvas)
+                        else:
+                            img = sp.render_frame(0, 0, preserve_origin=True)
+                            if not img.isNull():
+                                pm = QtGui.QPixmap.fromImage(img)
                 except Exception:
                     pm = QtGui.QPixmap()
         self._world_bg_cache[cache_key] = pm
@@ -713,6 +727,8 @@ class LevelEditorTab(QtWidgets.QWidget):
 
         bg_pm = self._get_world_bg_pixmap(world_idx)
         overlays = self._build_moving_group_overlays(lvl) if kind == "base" else []
+        prof = getattr(self._resolver, "_class_profile", None) if self._resolver is not None else None
+        bg_crop = getattr(prof, "bg_crop_offset", None) if prof is not None else None
 
         self.canvas.set_level_view(
             grid,
@@ -722,6 +738,7 @@ class LevelEditorTab(QtWidgets.QWidget):
             bg_pixmap=bg_pm,
             palette_idx=pal_idx,
             moving_overlays=overlays,
+            bg_crop_offset=bg_crop,
         )
         self._update_layer_menu_states()
         if self.canvas.selected_cell is not None:

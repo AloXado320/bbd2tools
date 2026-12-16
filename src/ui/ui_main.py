@@ -329,8 +329,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if logical == "l":
             si_tile_px = detect_tile_px_from_si(self._si_entries_ref())
             self.level_model = decode_levels_bytes(
-                self.jar_session.read_file(l_name),
-                tile_px=detected_tile_px,
+                write_archive_bytes(payloads),
+                tile_px=si_tile_px,
                 class_profile=self.class_profile,
             )
             self._rebuild_tileset_resolver()
@@ -385,7 +385,11 @@ class MainWindow(QtWidgets.QMainWindow):
             if session.resolve_name("l") is not None:
                 stage = "Decoding levels archive '/l'"
                 si_tile_px = detect_tile_px_from_si(self._si_entries_ref())
-                self.level_model = decode_levels_bytes(session.read_file("l"), tile_px=si_tile_px)
+                self.level_model = decode_levels_bytes(
+                    session.read_file("l"),
+                    tile_px=si_tile_px,
+                    class_profile=self.class_profile,
+                )
                 stage = "Building BrickTilesetResolver (/si[8] + /l)"
                 self._rebuild_tileset_resolver()
             else:

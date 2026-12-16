@@ -456,9 +456,10 @@ def analyze_class_map(class_files: dict[str, bytes]) -> GameClassProfile:
         cp_strings_by_class[cls_name] = strs
         cp_ints_by_class[cls_name] = ints
 
-        if super_name == "javax/microedition/lcdui/Canvas" and "/l" in strs:
+        is_canvas = super_name in ("javax/microedition/lcdui/Canvas", "com/nokia/mid/ui/FullCanvas")
+        if is_canvas and "/l" in strs:
             profile.canvas_class = cls_name
-        elif super_name == "javax/microedition/lcdui/Canvas" and profile.canvas_class is None:
+        elif is_canvas and profile.canvas_class is None:
             profile.canvas_class = cls_name
 
     if not parsed:
@@ -571,7 +572,11 @@ def analyze_class_map(class_files: dict[str, bytes]) -> GameClassProfile:
                 elif mn == "new" and args and profile.sprite_class:
                     if _cp_class_name(cp, args[0]) == profile.sprite_class:
                         creates_sprite = True
-            if m_desc in ("(II)V", "(III)V") and read_calls == 1 and (creates_sprite or profile.sprite_class is None):
+            if (
+                m_desc in ("(II)V", "(III)V")
+                and read_calls == 1
+                and (creates_sprite or profile.sprite_class is None or cls_name == profile.sprite_class)
+            ):
                 load_sprite_methods.add((cls_name, m_name, m_desc))
             elif m_desc == "(IIII)V" and read_calls == 2:
                 load_alpha_methods.add((cls_name, m_name, m_desc))

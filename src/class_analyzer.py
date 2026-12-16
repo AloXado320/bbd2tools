@@ -48,6 +48,7 @@ class GameClassProfile:
 
     # /si & /si1 sprite layout
     sprite_slots: dict[int, tuple[str, int]] = field(default_factory=dict)
+    loaded_entries: set[tuple[str, int]] = field(default_factory=set)
     alpha_pairs: dict[str, dict[int, int]] = field(default_factory=dict)
     brick_tileset_source: tuple[str, int] | None = None
     overlay_slot_base: int | None = None
@@ -98,6 +99,7 @@ class GameClassProfile:
                 "switch_source": list(self.switch_source) if self.switch_source else None,
                 "alpha_pairs": {k: dict(v) for k, v in self.alpha_pairs.items()},
                 "loaded_slots_count": len(self.sprite_slots),
+                "loaded_si_entries": sorted([list(x) for x in self.loaded_entries if x[0] in ("si", "si1")]),
             },
             "font_layout": {
                 "archive": self.font_archive,
@@ -663,6 +665,7 @@ def analyze_class_map(class_files: dict[str, bytes]) -> GameClassProfile:
                             entry_idx = int(call_args[1][1])
                             arch_key = current_archive.lower()
                             profile.sprite_slots[slot_id] = (arch_key, entry_idx)
+                            profile.loaded_entries.add((arch_key, entry_idx))
                             if arch_key in ("d1", "df") and entry_idx in (1, 2, 3, 4):
                                 if entry_idx not in profile.font_entries:
                                     profile.font_entries.append(entry_idx)
@@ -689,6 +692,7 @@ def analyze_class_map(class_files: dict[str, bytes]) -> GameClassProfile:
                             al_idx = int(call_args[2][1])
                             arch_key = current_archive.lower()
                             profile.sprite_slots[slot_id] = (arch_key, sp_idx)
+                            profile.loaded_entries.add((arch_key, sp_idx))
                             profile.alpha_pairs.setdefault(arch_key, {})[sp_idx] = al_idx
                         last_read_entry = None
                         continue

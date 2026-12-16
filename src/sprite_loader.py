@@ -1834,6 +1834,15 @@ class BrickTilesetResolver:
         self._overlay_offset_idx: int = 7 if self.compact_brick_defs else 8
         self._overlay_anim_idx: int = 8 if self.compact_brick_defs else 9
 
+        if class_profile is not None:
+            if getattr(class_profile, "rule_w_col", None) is not None and getattr(class_profile, "rule_h_col", None) is not None:
+                self._rule_w_idx = int(class_profile.rule_w_col)
+                self._rule_h_idx = int(class_profile.rule_h_col)
+                self.compact_brick_defs = self._rule_w_idx == 5
+                if getattr(class_profile, "overlay_col", None) is not None:
+                    self._overlay_offset_idx = int(class_profile.overlay_col)
+                    self._overlay_anim_idx = self._overlay_offset_idx + 1
+
         for rec in brick_properties:
             tag = int(rec.get("tag", -1))
             vals = [int(v) for v in rec.get("values", [])]
@@ -1846,6 +1855,20 @@ class BrickTilesetResolver:
 
         self._si1_base_offset: int = self._detect_si1_base_offset()
         self.si_overlay_base, self.si_switch_entry = self._detect_si_overlay_layout()
+
+        if class_profile is not None:
+            ov_src = getattr(class_profile, "overlay_source_base", None)
+            if ov_src is not None:
+                ov_arch, ov_base = ov_src
+                if ov_arch == "si1" and bool(self._si1_entries):
+                    self.si_overlay_base = 20
+                    self.si_switch_entry = 29
+                    self._si1_base_offset = 20 - int(ov_base)
+                elif ov_arch == "si" and not self._si1_entries:
+                    self.si_overlay_base = int(ov_base)
+                    sw_src = getattr(class_profile, "switch_source", None)
+                    self.si_switch_entry = int(sw_src[1]) if (sw_src and sw_src[0] == "si") else (int(ov_base) + 9)
+
         self._patch_lookup: dict[int, tuple[int, int]] = {}
         self._build_patch_lookup()
         self._render_cache: dict[tuple[int, int, int, int], BrickSpriteRender] = {}
@@ -1942,10 +1965,13 @@ class BrickTilesetResolver:
     def _is_si_entry_loaded(self, logical_idx: int) -> bool:
         """Return False if class_profile confirmed this JAR never loads the resolved /si or /si1 entry."""
         prof = self._class_profile
-        if prof is None or not getattr(prof, "sprite_slots", None):
+        if prof is None:
             return True
-        loaded = set(prof.sprite_slots.values())
-        if ("si", SI_BRICK_TILESET_ENTRY) not in loaded:
+        loaded = getattr(prof, "loaded_entries", None)
+        if not loaded:
+            slots = getattr(prof, "sprite_slots", None)
+            loaded = set(slots.values()) if slots else set()
+        if not loaded or ("si", SI_BRICK_TILESET_ENTRY) not in loaded:
             return True
         return self.resolve_si_source(logical_idx) in loaded
 

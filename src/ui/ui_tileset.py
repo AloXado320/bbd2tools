@@ -581,10 +581,11 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         size_row.addWidget(self.spin_rule_h)
         rf.addRow("Rule (0=Var):", size_row)
 
+        self.lbl_overlay = QtWidgets.QLabel("Ov /si (+20):")
         self.spin_overlay = QtWidgets.QSpinBox()
         self.spin_overlay.setRange(-1, 64)
         self.spin_overlay.valueChanged.connect(self._on_rule_field_changed)
-        rf.addRow("Ov /si (+20):", self.spin_overlay)
+        rf.addRow(self.lbl_overlay, self.spin_overlay)
 
         self.btn_edit_sprite = QtWidgets.QPushButton("Edit Sprite in Sprites ->")
         self.btn_edit_sprite.setEnabled(False)
@@ -641,6 +642,12 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             if z_idx >= 0:
                 self.zoom_combo.setCurrentIndex(z_idx)
 
+        if self._resolver is not None:
+            ov_base = getattr(self._resolver, "si_overlay_base", 20)
+            self.lbl_overlay.setText(f"Ov /si (+{ov_base}):")
+        else:
+            self.lbl_overlay.setText("Ov /si (+20):")
+
         self._populate_hp_tiers()
         self._refresh_palette_picker()
         self._populate_block_list(select_tile_id=prev_tile)
@@ -650,6 +657,12 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
 
     def _tile_px(self) -> int:
         return self._resolver.tile_px if self._resolver is not None else 10
+
+    def _brick_cols(self) -> tuple[int, int, int, int, int]:
+        """Return (behavior_col, rule_w_col, rule_h_col, overlay_offset_col, overlay_anim_col)."""
+        if self._resolver is not None and getattr(self._resolver, "compact_brick_defs", False):
+            return (4, 5, 6, 7, 8)
+        return (5, 6, 7, 8, 9)
 
     def _current_filter_mode(self) -> str:
         return str(self.filter_combo.currentData()) if self.filter_combo.count() > 0 else "all"
@@ -702,22 +715,24 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         if not bdef:
             return None
 
+        beh_col, _, _, ov_col, anim_col = self._brick_cols()
         brick_t = bdef[3] if len(bdef) > 3 else -1
-        behavior = bdef[5] if len(bdef) > 5 else -1
-        overlay_offset = bdef[8] if len(bdef) > 8 else -1
-        overlay_anim = bdef[9] if len(bdef) > 9 else 0
+        behavior = bdef[beh_col] if len(bdef) > beh_col else -1
+        overlay_offset = bdef[ov_col] if len(bdef) > ov_col else -1
+        overlay_anim = bdef[anim_col] if len(bdef) > anim_col else 0
 
-        if brick_t == 13:
+        if brick_t == 13 and self._resolver._is_si_entry_loaded(SI_BUMPER_ENTRY):
             arch, idx = self._resolver.resolve_si_source(SI_BUMPER_ENTRY)
             return (arch, idx, "Frames", 0)
-        if brick_t == 12:
+        if brick_t == 12 and self._resolver._is_si_entry_loaded(SI_FALLING_BLOCK_ENTRY):
             arch, idx = self._resolver.resolve_si_source(SI_FALLING_BLOCK_ENTRY)
             return (arch, idx, "Animations", 1)
-        if overlay_offset >= 0:
-            arch, idx = self._resolver.resolve_overlay_source(overlay_offset)
+        if overlay_offset >= 0 and self._resolver._is_si_entry_loaded(self._resolver.si_overlay_base + overlay_offset):
             anim_id = 0 if behavior in (12, 13, 14, 20) else overlay_anim
-            return (arch, idx, "Animations", anim_id)
-        if behavior == 19:
+            if anim_id >= 0:
+                arch, idx = self._resolver.resolve_overlay_source(overlay_offset)
+                return (arch, idx, "Animations", anim_id)
+        if behavior == 19 and self._resolver._is_si_entry_loaded(self._resolver.si_switch_entry):
             arch, idx = self._resolver.resolve_switch_source()
             return (arch, idx, "Frames", 0)
         return None
@@ -728,7 +743,9 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             return False
         bdef = self._resolver.get_brick_def(tile_id)
         brick_t = bdef[3] if bdef and len(bdef) > 3 else -1
-        if brick_t in (12, 13):
+        if brick_t == 13 and self._resolver._is_si_entry_loaded(SI_BUMPER_ENTRY):
+            return False
+        if brick_t == 12 and self._resolver._is_si_entry_loaded(SI_FALLING_BLOCK_ENTRY):
             return False
 
         for row in patch_tiles:
@@ -763,37 +780,39 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         if not bdef:
             return QtGui.QImage(), (0, 0)
 
+        beh_col, _, _, ov_col, anim_col = self._brick_cols()
         tp = self._tile_px()
         brick_t = bdef[3] if len(bdef) > 3 else -1
-        behavior = bdef[5] if len(bdef) > 5 else -1
-        overlay_offset = bdef[8] if len(bdef) > 8 else -1
-        overlay_anim = bdef[9] if len(bdef) > 9 else 0
+        behavior = bdef[beh_col] if len(bdef) > beh_col else -1
+        overlay_offset = bdef[ov_col] if len(bdef) > ov_col else -1
+        overlay_anim = bdef[anim_col] if len(bdef) > anim_col else 0
 
         parts: list[tuple[QtGui.QImage, int, int]] = []
 
-        if brick_t == 13:
+        if brick_t == 13 and self._resolver._is_si_entry_loaded(SI_BUMPER_ENTRY):
             sp = self._resolver.get_si_sprite(SI_BUMPER_ENTRY)
             if sp is not None:
                 parts.extend(sp.collect_frame_render_parts(0, ((pw * tp) // 2) - tp, ((ph * tp) // 2) - tp, 0))
-        elif brick_t == 12:
+        elif brick_t == 12 and self._resolver._is_si_entry_loaded(SI_FALLING_BLOCK_ENTRY):
             sp = self._resolver.get_si_sprite(SI_FALLING_BLOCK_ENTRY)
             if sp is not None:
                 parts.extend(sp.collect_anim_render_parts(1, 0, 0, 0, 0))
         else:
-            if behavior == 19:
+            if behavior == 19 and self._resolver._is_si_entry_loaded(self._resolver.si_switch_entry):
                 sw_sp = self._resolver.get_switch_sprite()
                 if sw_sp is not None:
                     for k in range(pw):
                         f_id = 0 if k == 0 else (2 if k == pw - 1 else 1)
                         parts.extend(sw_sp.collect_frame_render_parts(f_id, k * tp, 0, 0))
-            if overlay_offset >= 0:
+            if overlay_offset >= 0 and self._resolver._is_si_entry_loaded(self._resolver.si_overlay_base + overlay_offset):
                 ov_sp = self._resolver.get_overlay_sprite(overlay_offset)
                 if ov_sp is not None:
                     is_centered = behavior in (12, 13, 14, 20)
                     anim_id = 0 if is_centered else overlay_anim
-                    ox = ((pw * tp) // 2) if is_centered else 0
-                    oy = ((ph * tp) // 2) if is_centered else 0
-                    parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, 0))
+                    if anim_id >= 0:
+                        ox = ((pw * tp) // 2) if is_centered else 0
+                        oy = ((ph * tp) // 2) if is_centered else 0
+                        parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, 0))
 
         if not parts:
             return QtGui.QImage(), (0, 0)
@@ -877,7 +896,7 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         for rec in self._level_model.brick_properties:
             if int(rec.get("tag", -1)) == 2:
                 vals = rec.get("values", [])
-                if len(vals) >= 8 and int(vals[1]) == mat and int(vals[2]) == var:
+                if len(vals) >= 7 and int(vals[1]) == mat and int(vals[2]) == var:
                     return rec
         return None
 
@@ -1065,16 +1084,17 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             hp_idx = self.combo_hp_tier.count() - 1
         self.combo_hp_tier.setCurrentIndex(hp_idx)
 
-        beh_val = int(vals[5]) if len(vals) > 5 else 0
+        beh_col, w_col, h_col, ov_col, _ = self._brick_cols()
+        beh_val = int(vals[beh_col]) if len(vals) > beh_col else 0
         beh_idx = self.combo_behavior.findData(beh_val)
         if beh_idx < 0:
             self.combo_behavior.addItem(f"{beh_val} - Custom", beh_val)
             beh_idx = self.combo_behavior.count() - 1
         self.combo_behavior.setCurrentIndex(beh_idx)
 
-        self.spin_rule_w.setValue(int(vals[6]) if len(vals) > 6 else 1)
-        self.spin_rule_h.setValue(int(vals[7]) if len(vals) > 7 else 1)
-        self.spin_overlay.setValue(int(vals[8]) if len(vals) > 8 else -1)
+        self.spin_rule_w.setValue(int(vals[w_col]) if len(vals) > w_col else 1)
+        self.spin_rule_h.setValue(int(vals[h_col]) if len(vals) > h_col else 1)
+        self.spin_overlay.setValue(int(vals[ov_col]) if len(vals) > ov_col else -1)
 
         for w in widgets:
             w.blockSignals(False)
@@ -1199,17 +1219,18 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         if rec is None:
             return
 
+        beh_col, w_col, h_col, ov_col, _ = self._brick_cols()
         vals = rec["values"]
         if len(vals) > 3:
             vals[3] = int(self.combo_hp_tier.currentData())
-        if len(vals) > 5:
-            vals[5] = int(self.combo_behavior.currentData())
-        if len(vals) > 6:
-            vals[6] = self.spin_rule_w.value()
-        if len(vals) > 7:
-            vals[7] = self.spin_rule_h.value()
-        if len(vals) > 8:
-            vals[8] = self.spin_overlay.value()
+        if len(vals) > beh_col:
+            vals[beh_col] = int(self.combo_behavior.currentData())
+        if len(vals) > w_col:
+            vals[w_col] = self.spin_rule_w.value()
+        if len(vals) > h_col:
+            vals[h_col] = self.spin_rule_h.value()
+        if len(vals) > ov_col:
+            vals[ov_col] = self.spin_overlay.value()
 
         self.tileset_modified.emit()
         self.status_message.emit(f"Updated /l[1] rules for block #{self._selected_tile_id:03d}.")
@@ -1408,17 +1429,22 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
                         self._si_sprite.set_module_pixel_index(mod_id, tp - 1, p_i, border_c)
                 self._si_sprite.add_frame_entry(tid - 1, target=mod_id, ox=0, oy=0, transform=0, is_subframe=False)
 
+        beh_col, w_col, h_col, ov_col, _ = self._brick_cols()
         new_vals = [0] * tag2_len
         new_vals[0] = max_tag2_id + 1
         new_vals[1] = mat
         new_vals[2] = var
         new_vals[3] = cfg["hp_tier"]
-        new_vals[5] = cfg["behavior"]
-        new_vals[6] = cfg["rule_w"]
-        new_vals[7] = cfg["rule_h"]
-        for ov_col in (8, 10, 12):
-            if ov_col < tag2_len:
-                new_vals[ov_col] = -1
+        if beh_col < tag2_len:
+            new_vals[beh_col] = cfg["behavior"]
+        if w_col < tag2_len:
+            new_vals[w_col] = cfg["rule_w"]
+        if h_col < tag2_len:
+            new_vals[h_col] = cfg["rule_h"]
+        ov_defaults = (7, 9, 11) if ov_col == 7 else (8, 10, 12)
+        for c_idx in ov_defaults:
+            if c_idx < tag2_len:
+                new_vals[c_idx] = -1
 
         self._level_model.brick_properties.append({
             "tag": 2,

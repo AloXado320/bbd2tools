@@ -1868,7 +1868,7 @@ class BrickTilesetResolver:
         ):
             return 18
 
-        if len(si1) <= 22 and bool(si1[0]) and is_valid_bsprite(si1[0]):
+        if len(si1) > 1 and bool(si1[0]) and is_valid_bsprite(si1[0]) and bool(si1[1]) and is_valid_bsprite(si1[1]):
             return 20
         return 19
 
@@ -1887,9 +1887,9 @@ class BrickTilesetResolver:
         elif self.tile_px == 7:
             candidates = ((21, 30), (20, 29), (18, 27), (17, 26))
         elif self.tile_px == 5:
-            candidates = ((20, 29), (19, 27), (17, 26), (18, 27), (21, 30))
+            candidates = ((20, 29), (19, 28), (17, 26), (18, 27), (21, 30))
         elif self.tile_px == 4:
-            candidates = ((19, 27), (20, 29), (17, 26), (18, 27), (21, 30))
+            candidates = ((19, 28), (20, 29), (17, 26), (18, 27), (21, 30))
         else:
             candidates = ((20, 29), (21, 30), (18, 27), (17, 26))
 
@@ -1938,6 +1938,16 @@ class BrickTilesetResolver:
             if 0 <= si1_idx < len(self._si1_entries):
                 return ("si1", si1_idx)
         return ("si", entry_idx)
+
+    def _is_si_entry_loaded(self, logical_idx: int) -> bool:
+        """Return False if class_profile confirmed this JAR never loads the resolved /si or /si1 entry."""
+        prof = self._class_profile
+        if prof is None or not getattr(prof, "sprite_slots", None):
+            return True
+        loaded = set(prof.sprite_slots.values())
+        if ("si", SI_BRICK_TILESET_ENTRY) not in loaded:
+            return True
+        return self.resolve_si_source(logical_idx) in loaded
 
     def get_si_sprite(self, entry_idx: int) -> BSprite | None:
         arch_name, local_idx = self.resolve_si_source(entry_idx)
@@ -1992,6 +2002,11 @@ class BrickTilesetResolver:
         if not attr:
             return None
         return self.brick_rules.get((int(attr["material_type"]), int(attr["shape_variant"])))
+
+    def get_brick_col_indices(self) -> tuple[int, int, int, int]:
+        """Return (behavior_col, rule_w_col, rule_h_col, overlay_offset_col) for tag-2 records."""
+        beh_col = 4 if self.compact_brick_defs else 5
+        return (beh_col, self._rule_w_idx, self._rule_h_idx, self._overlay_offset_idx)
 
     def is_valid_brick_anchor(self, tile_id: int) -> bool:
         attr = self.attrs_by_id.get(tile_id)
@@ -2238,19 +2253,19 @@ class BrickTilesetResolver:
 
         parts: list[tuple[QImage, int, int]] = []
 
-        if brick_t == 13:
+        if brick_t == 13 and self._is_si_entry_loaded(SI_BUMPER_ENTRY):
             bumper_sp = self.get_si_sprite(SI_BUMPER_ENTRY)
             if bumper_sp is not None:
                 parts.extend(
                     bumper_sp.collect_frame_render_parts(0, ((span_w * tp) // 2) - tp, ((span_h * tp) // 2) - tp, 0)
                 )
 
-        elif brick_t == 12:
+        elif brick_t == 12 and self._is_si_entry_loaded(SI_FALLING_BLOCK_ENTRY):
             fall_sp = self.get_si_sprite(SI_FALLING_BLOCK_ENTRY)
             if fall_sp is not None:
                 parts.extend(fall_sp.collect_anim_render_parts(1, 0, 0, 0, 0))
 
-        else:
+        if not parts:
             raw_byte = int(attr["raw_byte"]) & 0xFF
             anchor = self._patch_lookup.get(raw_byte)
             mat = int(attr["material_type"])
@@ -2279,21 +2294,22 @@ class BrickTilesetResolver:
                             dy = 0 if cy == 0 else (2 if cy == span_h - 1 else 1)
                             add_base_tile(n7 + dx, n8 + dy, cx * tp, cy * tp)
 
-            if behavior == 19:
+            if behavior == 19 and self._is_si_entry_loaded(self.si_switch_entry):
                 sw_sp = self.get_switch_sprite()
                 if sw_sp is not None:
                     for k in range(span_w):
                         f_id = 0 if k == 0 else (2 if k == span_w - 1 else 1)
                         parts.extend(sw_sp.collect_frame_render_parts(f_id, k * tp, 0, 0))
 
-            if overlay_offset >= 0:
+            if overlay_offset >= 0 and self._is_si_entry_loaded(self.si_overlay_base + overlay_offset):
                 ov_sp = self.get_overlay_sprite(overlay_offset)
                 if ov_sp is not None:
                     is_centered = behavior in (12, 13, 14, 20)
                     anim_id = 0 if is_centered else overlay_anim
-                    ox = ((span_w * tp) // 2) if is_centered else 0
-                    oy = ((span_h * tp) // 2) if is_centered else 0
-                    parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, 0))
+                    if anim_id >= 0:
+                        ox = ((span_w * tp) // 2) if is_centered else 0
+                        oy = ((span_h * tp) // 2) if is_centered else 0
+                        parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, 0))
 
         if not parts:
             self._render_cache[key] = empty_res

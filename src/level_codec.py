@@ -91,7 +91,7 @@ def _is_plain_grid_entry(raw: bytes) -> bool:
     return len(raw) >= 4 and raw[0] > 0 and raw[1] > 0 and len(raw) == 4 + raw[0] * raw[1]
 
 
-def detect_l_archive_layout(entries: list[bytes], class_profile: Any | None = None) -> dict[str, int]:
+def detect_l_archive_layout(entries: list[bytes], class_profile: Any | None = None) -> dict[str, Any]:
     """Auto-detect /l entry indices (standard 91-entry, N80 83-entry, and SGHE250i Lite layouts)."""
     n = len(entries)
 
@@ -117,6 +117,7 @@ def detect_l_archive_layout(entries: list[bytes], class_profile: Any | None = No
                 "subgrid_start": sub_start,
                 "subgrid_end": min(n, sub_end),
                 "extra_mode_start": extra_start,
+                "extra_mode_entries": sorted(int(e) for e in extras if 0 <= int(e) < n),
                 "stages_per_world": spw,
             }
 
@@ -482,9 +483,9 @@ def encode_event_stream(events: list[dict[str, Any]], tile_px: int = 10) -> byte
     return bytes(out)
 
 
-def detect_tile_px_from_l_entries(entries: list[bytes]) -> int:
+def detect_tile_px_from_l_entries(entries: list[bytes], class_profile: Any | None = None) -> int:
     """Fallback heuristic to detect tile_px (7, 10, 15, or 20) from /l event streams when /si is unavailable."""
-    layout = detect_l_archive_layout(entries)
+    layout = detect_l_archive_layout(entries, class_profile=class_profile)
     campaign_start = layout.get("campaign_start", CAMPAIGN_START_INDEX)
     item_coords: list[int] = []
     all_coords: list[int] = []
@@ -735,7 +736,11 @@ def decode_levels_bytes(
     layout = detect_l_archive_layout(entries, class_profile=class_profile)
     campaign_start = layout.get("campaign_start", CAMPAIGN_START_INDEX)
     prof_tp = getattr(class_profile, "tile_px", None) if class_profile is not None else None
-    resolved_tile_px = tile_px if tile_px is not None else (prof_tp if prof_tp is not None else detect_tile_px_from_l_entries(entries))
+    resolved_tile_px = (
+        tile_px
+        if tile_px is not None
+        else (prof_tp if prof_tp is not None else detect_tile_px_from_l_entries(entries, class_profile=class_profile))
+    )
 
     brick_attrs = decode_brick_attributes(entries[0]) if entries[0] else []
     brick_props = decode_brick_properties(entries[1]) if entries[1] else []
@@ -787,9 +792,14 @@ def decode_levels_bytes(
 
     extra_start = layout["extra_mode_start"]
     extra_modes: dict[int, dict[str, Any]] = {}
-    for offset in sorted(EXTRA_MODE_OFFSETS.keys()):
-        entry_idx = extra_start + offset
-        if entry_idx < len(entries) and entries[entry_idx]:
+    explicit_extras = layout.get("extra_mode_entries")
+    extra_pairs = (
+        [(entry_idx, idx) for idx, entry_idx in enumerate(explicit_extras)]
+        if explicit_extras
+        else [(extra_start + offset, offset) for offset in sorted(EXTRA_MODE_OFFSETS.keys())]
+    )
+    for entry_idx, offset in extra_pairs:
+        if 0 <= entry_idx < len(entries) and entries[entry_idx]:
             try:
                 extra_modes[entry_idx] = decode_extra_mode_entry(
                     entries[entry_idx],

@@ -620,8 +620,9 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         self._si_entries = si_entries
         self._si_sprite = None
 
-        if si_entries is not None and len(si_entries) > SI_BRICK_TILESET_ENTRY and si_entries[SI_BRICK_TILESET_ENTRY]:
-            self._si_sprite = BSprite(si_entries[SI_BRICK_TILESET_ENTRY])
+        ts_entry = self._si_tileset_entry()
+        if si_entries is not None and len(si_entries) > ts_entry and si_entries[ts_entry]:
+            self._si_sprite = BSprite(si_entries[ts_entry])
 
         has_data = self._level_model is not None and self._si_sprite is not None
         self.btn_new_block.setEnabled(has_data and (self._si_sprite.flags & 0x1000000) != 0)
@@ -654,6 +655,11 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
         self._populate_hp_tiers()
         self._refresh_palette_picker()
         self._populate_block_list(select_tile_id=prev_tile)
+
+    def _si_tileset_entry(self) -> int:
+        if self._resolver is not None:
+            return int(getattr(self._resolver, "si_tileset_entry", SI_BRICK_TILESET_ENTRY))
+        return SI_BRICK_TILESET_ENTRY
 
     def _current_palette_idx(self) -> int:
         return int(self.palette_combo.currentData()) if self.palette_combo.count() > 0 else 0
@@ -1193,7 +1199,7 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
 
     def _schedule_si_sync(self) -> None:
         if self._si_entries is not None and self._si_sprite is not None:
-            self._si_entries[SI_BRICK_TILESET_ENTRY] = self._si_sprite.to_bytes()
+            self._si_entries[self._si_tileset_entry()] = self._si_sprite.to_bytes()
             self._pending_sync = True
             self._sync_timer.start()
 
@@ -1203,13 +1209,13 @@ class TilesetBlockEditorTab(QtWidgets.QWidget):
             return
         self._pending_sync = False
         self.tileset_modified.emit()
-        self.status_message.emit(f"Saved pixel edits for block #{self._selected_tile_id:03d} to /si[8].")
+        self.status_message.emit(f"Saved pixel edits for block #{self._selected_tile_id:03d} to /si[{self._si_tileset_entry()}].")
 
     def _commit_si_sprite_now(self, message: str) -> None:
         self._sync_timer.stop()
         self._pending_sync = False
         if self._si_entries is not None and self._si_sprite is not None:
-            self._si_entries[SI_BRICK_TILESET_ENTRY] = self._si_sprite.to_bytes()
+            self._si_entries[self._si_tileset_entry()] = self._si_sprite.to_bytes()
         self.tileset_modified.emit()
         self.status_message.emit(message)
 

@@ -141,12 +141,15 @@ def is_valid_bsprite(raw: bytes) -> bool:
         return False
 
 
-def detect_tile_px_from_si(si_entries: list[bytes] | None) -> int:
+def detect_tile_px_from_si(
+    si_entries: list[bytes] | None,
+    tileset_entry: int = SI_BRICK_TILESET_ENTRY,
+) -> int:
     """Auto-detect brick cell pixel size from /si[8] modules (5, 7, 10, 13, 15, 20)."""
-    if not si_entries or len(si_entries) <= SI_BRICK_TILESET_ENTRY or not si_entries[SI_BRICK_TILESET_ENTRY]:
+    if not si_entries or len(si_entries) <= tileset_entry or not si_entries[tileset_entry]:
         return 10
     try:
-        sp = BSprite(si_entries[SI_BRICK_TILESET_ENTRY])
+        sp = BSprite(si_entries[tileset_entry])
     except Exception:
         return 10
 
@@ -1800,12 +1803,21 @@ class BrickTilesetResolver:
         self._si_sprites: dict[tuple[str, int], BSprite | None] = {}
         self._class_profile = class_profile
 
-        base_sprite = self.get_si_sprite(SI_BRICK_TILESET_ENTRY)
+        ts_src = getattr(class_profile, "brick_tileset_source", None) if class_profile is not None else None
+        self.si_tileset_entry: int = (
+            int(ts_src[1]) if (ts_src is not None and ts_src[0] == "si") else SI_BRICK_TILESET_ENTRY
+        )
+
+        base_sprite = self.get_si_sprite(self.si_tileset_entry)
         if base_sprite is None:
-            raise ValueError(f"Missing brick tileset sprite at /si[{SI_BRICK_TILESET_ENTRY}].")
+            raise ValueError(f"Missing brick tileset sprite at /si[{self.si_tileset_entry}].")
         self.sprite: BSprite = base_sprite
         prof_tp = getattr(class_profile, "tile_px", None) if class_profile is not None else None
-        self.tile_px: int = tile_px if tile_px is not None else (prof_tp if prof_tp is not None else detect_tile_px_from_si(si_entries))
+        self.tile_px: int = (
+            tile_px
+            if tile_px is not None
+            else (prof_tp if prof_tp is not None else detect_tile_px_from_si(si_entries, tileset_entry=self.si_tileset_entry))
+        )
 
         self.attrs_by_id: dict[int, dict[str, int]] = {
             int(item["tile_id"]): item for item in brick_attributes
@@ -1971,7 +1983,7 @@ class BrickTilesetResolver:
         if not loaded:
             slots = getattr(prof, "sprite_slots", None)
             loaded = set(slots.values()) if slots else set()
-        if not loaded or ("si", SI_BRICK_TILESET_ENTRY) not in loaded:
+        if not loaded or ("si", self.si_tileset_entry) not in loaded:
             return True
         return self.resolve_si_source(logical_idx) in loaded
 
@@ -1984,9 +1996,9 @@ class BrickTilesetResolver:
         if entries is not None and 0 <= local_idx < len(entries) and entries[local_idx]:
             raw = entries[local_idx]
             try:
-                sp = BSprite(raw, strict=(entry_idx != SI_BRICK_TILESET_ENTRY))
+                sp = BSprite(raw, strict=(entry_idx != self.si_tileset_entry))
             except Exception as exc:
-                if entry_idx == SI_BRICK_TILESET_ENTRY:
+                if entry_idx == self.si_tileset_entry:
                     raise ValueError(
                         f"Failed to parse /{arch_name}[{local_idx}] as BSprite "
                         f"(size={len(raw)} bytes, head={raw[:16].hex(' ')}): {exc}"

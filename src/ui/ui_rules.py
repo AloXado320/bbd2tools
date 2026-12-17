@@ -39,7 +39,7 @@ RULE_CATEGORIES: tuple[tuple[str, str, int | None, str], ...] = (
         "shop",
         "Shop & Stars (Tag 14)",
         14,
-        "Stars 1..3 (cols 6..8): Star thresholds required to unlock shop upgrades/items",
+        "Max Lv(2): 0=Consumable, 1=Single-buy, 3=3-tier | Cost 1..3 (cols 3..5): Price x1,000 | Stars 1..3 (cols 6..8): Unlock thresholds",
     ),
     (
         "other",
@@ -60,6 +60,7 @@ CATEGORY_COLUMN_LABELS: dict[str, dict[int, str]] = {
         5: "Brick Pal",
         8: "Debris 1",
         9: "Debris 2",
+        10: "World ID",
         11: "Music (+16)",
     },
     "bricks": {
@@ -87,6 +88,12 @@ CATEGORY_COLUMN_LABELS: dict[str, dict[int, str]] = {
         1: "Tutorial",
     },
     "shop": {
+        0: "Item ID",
+        1: "Ref",
+        2: "Max Lv",
+        3: "Cost 1 (x1K)",
+        4: "Cost 2 (x1K)",
+        5: "Cost 3 (x1K)",
         6: "Stars 1",
         7: "Stars 2",
         8: "Stars 3",

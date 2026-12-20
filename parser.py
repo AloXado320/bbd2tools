@@ -6,9 +6,33 @@ import os
 import struct
 import sys
 import traceback
+import zipfile
 
 
 MANIFEST_FILENAME = "manifest.json"
+JAR_MANIFEST_FILENAME = "jar_manifest.json"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+# Contenedores conocidos (solo para ordenar la salida; el escaneo autodetecta cualquier otro)
+KNOWN_ARCHIVES: tuple[str, ...] = (
+    "/l",
+    "/s",
+    "/snd",
+    "/d1",
+    "/d2",
+    "/df",
+    "/si",
+    "/si1",
+    "/si2",
+    "/sm",
+    "/sm1",
+    "/smg",
+    "/smap1",
+    "/smap2",
+    "/sb",
+    "/sl",
+    "/bg",
+)
 
 
 def detect_extension(data: bytes) -> str:
@@ -19,7 +43,7 @@ def detect_extension(data: bytes) -> str:
         return ".wav"
     if data.startswith(b"#!AMR"):
         return ".amr"
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+    if data.startswith(PNG_SIGNATURE):
         return ".png"
     return ".bin"
 
@@ -93,8 +117,48 @@ def write_archive_entries(output_archive: str, payloads: list[bytes]) -> int:
     return len(blob)
 
 
+def is_gameloft_archive(raw: bytes) -> bool:
+    """Return True if raw bytes look like a valid Gameloft offset-table archive."""
+    if len(raw) < 10 or raw.startswith(PNG_SIGNATURE):
+        return False
+    try:
+        entries = read_archive_bytes(raw)
+        return len(entries) > 0
+    except Exception:
+        return False
+
+
+def discover_jar_archives(jar_path: str) -> list[str]:
+    """List logical archive names (e.g. '/l', '/si', '/smg') found inside a Gameloft JAR."""
+    found: list[str] = []
+    seen: set[str] = set()
+    with zipfile.ZipFile(jar_path, "r") as zf:
+        names = zf.namelist()
+        by_logical = {"/" + n.lstrip("/").lower(): n for n in names if not n.endswith("/")}
+
+        for logical in KNOWN_ARCHIVES:
+            actual = by_logical.get(logical.lower())
+            if actual is None:
+                continue
+            raw = zf.read(actual)
+            if is_gameloft_archive(raw):
+                found.append("/" + actual.lstrip("/"))
+                seen.add(actual)
+
+        for name in names:
+            if name.endswith("/") or name in seen:
+                continue
+            if name.lower().endswith((".class", ".png", ".mf", ".sf", ".rsa", ".dsa")):
+                continue
+            raw = zf.read(name)
+            if is_gameloft_archive(raw):
+                found.append("/" + name.lstrip("/"))
+                seen.add(name)
+    return found
+
+
 def extract_archive(archive_path: str, output_dir: str | None = None) -> None:
-    """Extract a container archive into individual files + manifest.json."""
+    """Extract a single container archive into individual files + manifest.json."""
     entries = read_archive_entries(archive_path)
 
     if output_dir is None:
@@ -129,6 +193,86 @@ def extract_archive(archive_path: str, output_dir: str | None = None) -> None:
 
     print(f"\nDone: {extracted_count} non-empty files extracted to '{output_dir}'.")
     print(f"File list saved to '{manifest_path}'.")
+
+
+def extract_jar(jar_path: str, output_dir: str | None = None) -> None:
+    """Extract all Gameloft container archives and standalone PNGs from a .jar file."""
+    if not os.path.isfile(jar_path):
+        raise FileNotFoundError(f"JAR file not found: '{jar_path}'")
+
+    if output_dir is None:
+        output_dir = f"{os.path.splitext(jar_path)[0]}_extracted"
+    os.makedirs(output_dir, exist_ok=True)
+
+    archives_dir = os.path.join(output_dir, "archives")
+    images_dir = os.path.join(output_dir, "images")
+    os.makedirs(archives_dir, exist_ok=True)
+    os.makedirs(images_dir, exist_ok=True)
+
+    jar_manifest: dict[str, object] = {
+        "source_jar": os.path.basename(jar_path),
+        "archives": [],
+        "images": [],
+    }
+
+    with zipfile.ZipFile(jar_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename
+            low = name.lower()
+            if low.endswith((".class", ".mf", ".sf", ".rsa", ".dsa")):
+                continue
+            raw = zf.read(name)
+
+            if raw.startswith(PNG_SIGNATURE):
+                rel = name.lstrip("/")
+                if not rel.lower().endswith(".png"):
+                    rel += ".png"
+                target = os.path.join(images_dir, rel)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target, "wb") as f:
+                    f.write(raw)
+                jar_manifest["images"].append({"jar_name": name, "file": os.path.join("images", rel)})
+                print(f"[PNG] {name} -> {rel} ({len(raw)} bytes)")
+                continue
+
+            if is_gameloft_archive(raw):
+                clean = name.lstrip("/")
+                entries = read_archive_bytes(raw)
+                sub_dir = os.path.join(archives_dir, clean)
+                os.makedirs(sub_dir, exist_ok=True)
+
+                pad = max(2, len(str(max(0, len(entries) - 1))))
+                flist: list[str | None] = []
+                for idx, blob in enumerate(entries):
+                    if not blob:
+                        flist.append(None)
+                        continue
+                    ext = detect_extension(blob)
+                    fname = f"entry_{idx:0{pad}d}{ext}"
+                    with open(os.path.join(sub_dir, fname), "wb") as ef:
+                        ef.write(blob)
+                    flist.append(fname)
+
+                with open(os.path.join(sub_dir, MANIFEST_FILENAME), "w", encoding="utf-8") as mf:
+                    json.dump(flist, mf, indent=2)
+
+                jar_manifest["archives"].append({
+                    "jar_name": name,
+                    "dir": os.path.join("archives", clean),
+                    "count": len(entries),
+                })
+                print(f"[ARC] /{clean} -> {len(entries)} entries")
+
+    mf_path = os.path.join(output_dir, JAR_MANIFEST_FILENAME)
+    with open(mf_path, "w", encoding="utf-8") as f:
+        json.dump(jar_manifest, f, indent=2)
+
+    print(
+        f"\nDone: extracted {len(jar_manifest['archives'])} archives and "
+        f"{len(jar_manifest['images'])} PNGs to '{output_dir}'."
+    )
 
 
 def pack_archive(input_target: str, output_archive: str) -> None:
@@ -171,15 +315,31 @@ def pack_archive(input_target: str, output_archive: str) -> None:
     print(f"Done: packed {len(payloads)} entries into '{output_archive}' ({total_size} bytes).")
 
 
+def list_jar_contents(jar_path: str) -> None:
+    """List detected Gameloft archives and entry counts inside a .jar file."""
+    archives = discover_jar_archives(jar_path)
+    with zipfile.ZipFile(jar_path, "r") as zf:
+        for logical in archives:
+            name = logical.lstrip("/")
+            if name not in zf.namelist():
+                name = logical
+            raw = zf.read(name)
+            entries = read_archive_bytes(raw)
+            non_empty = sum(1 for e in entries if e)
+            print(f"{logical:8s}  {len(entries):3d} entries ({non_empty:3d} active)  {len(raw):7d} bytes")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="parser.py",
-        description="Block Breaker Deluxe 2 - Container Archive Extractor & Repacker (snd, l, sm, sb, si, d1, s)",
+        description="Universal Gameloft Container Archive & JAR Extractor/Repacker (BBD1, BBD2, etc.)",
     )
     action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument("--extract", metavar="ARCHIVE", help="Extract a container archive to files + manifest.json.")
+    action.add_argument("--extract", metavar="ARCHIVE", help="Extract a single container archive to files + manifest.json.")
+    action.add_argument("--extract-jar", metavar="JAR", help="Extract all Gameloft archives and root PNGs from a .jar.")
+    action.add_argument("--list-jar", metavar="JAR", help="List detected Gameloft container archives inside a .jar.")
     action.add_argument("--pack", metavar="INPUT", help="Pack a directory or manifest.json into an archive.")
-    parser.add_argument("-o", "--output", metavar="PATH", help="Output directory (extract) or archive file (pack).")
+    parser.add_argument("-o", "--output", metavar="PATH", help="Output directory (extract/extract-jar) or archive file (pack).")
     return parser
 
 
@@ -189,6 +349,10 @@ def main() -> None:
     try:
         if args.extract:
             extract_archive(args.extract, args.output)
+        elif args.extract_jar:
+            extract_jar(args.extract_jar, args.output)
+        elif args.list_jar:
+            list_jar_contents(args.list_jar)
         elif args.pack:
             if not args.output:
                 parser.error("--pack requires -o / --output <output_archive>.")

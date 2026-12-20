@@ -250,6 +250,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dirty = True
         if self.archive_tab.archive_combo.currentText() == archive_name:
             self.archive_tab._populate_table(archive_name)
+        self.string_tab.load_font_archives(self.archive_tab.archive_buffers, class_profile=self.class_profile)
 
     def _rebuild_tileset_resolver(self) -> None:
         self.tileset_resolver = None
@@ -331,8 +332,10 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.jar_session is not None and payloads is not None:
                 self.jar_session.write_file(archive_name, write_archive_bytes(payloads))
             self.level_tab.refresh_backgrounds()
-        elif logical in ("d1", "df") and self.font_dialog is not None and self.font_dialog.isVisible():
-            self.font_dialog.load_archives(self.archive_tab.archive_buffers)
+        elif logical in ("d1", "df"):
+            self.string_tab.load_font_archives(self.archive_tab.archive_buffers, class_profile=self.class_profile)
+            if self.font_dialog is not None and self.font_dialog.isVisible():
+                self.font_dialog.load_archives(self.archive_tab.archive_buffers, class_profile=self.class_profile)
 
     def _on_archive_entry_replaced(self, archive_name: str, _: int) -> None:
         logical = archive_name.lstrip("/").lower()
@@ -359,8 +362,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 if self.jar_session is not None:
                     self.jar_session.write_file(archive_name, write_archive_bytes(payloads))
                 self.level_tab.refresh_backgrounds()
-            elif logical in ("d1", "df") and self.font_dialog is not None and self.font_dialog.isVisible():
-                self.font_dialog.load_archives(self.archive_tab.archive_buffers)
+            elif logical in ("d1", "df"):
+                self.string_tab.load_font_archives(self.archive_tab.archive_buffers, class_profile=self.class_profile)
+                if self.font_dialog is not None and self.font_dialog.isVisible():
+                    self.font_dialog.load_archives(self.archive_tab.archive_buffers, class_profile=self.class_profile)
         elif logical == "s":
             self.string_tab.load_model(decode_string_archive_model(write_archive_bytes(payloads)))
 
@@ -397,6 +402,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.archive_tab.load_archives(buffers)
             self.sprite_tab.load_archives(buffers)
             self.images_tab.load_jar(session)
+            self.string_tab.load_font_archives(buffers, class_profile=self.class_profile)
             self._update_font_menu_label()
             if self.font_dialog is not None and self.font_dialog.isVisible():
                 self.font_dialog.load_archives(buffers, class_profile=self.class_profile)
@@ -423,7 +429,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 stage = "Decoding strings archive '/s'"
                 self.string_tab.load_model(decode_string_archive_model(session.read_file("s")))
             else:
-                self.string_tab.load_strings(None)
+                self.string_tab.load_model(None)
 
             self.dirty = False
             self.setWindowTitle(f"bbd2tools - {os.path.basename(path)}")

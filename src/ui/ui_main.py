@@ -16,8 +16,8 @@ from src.ui.ui_font import FontGlyphMapDialog
 from src.ui.ui_images import RootImagesTab
 from src.ui.ui_level import LevelEditorTab
 from src.ui.ui_rules import RulesEditorTab
-from src.ui.ui_sprite import SpriteEditorTab
-from src.ui.ui_string import StringEditorTab
+from src.ui.ui_sprites import SpriteEditorTab
+from src.ui.ui_strings import StringEditorTab
 from src.ui.ui_subgrid import MovingSubgridTab
 from src.ui.ui_tileset import TilesetBlockEditorTab
 

@@ -6,6 +6,7 @@ __pycache__/
 # Java files
 *.zip
 *.jar
+*.java
 
 # Misc
 *.ini

@@ -8,24 +8,30 @@
 
 ## Features
 
-* **Automatic Bytecode Profiling (`src/class_analyzer.py`):**
-  * Inspects the JAR's `.class` files on load to detect tile size (`tile_px`: 4, 5, 7, 10, 13, 15, 20 px), `/l` archive layout, `/l[1]` column offsets, `/si` & `/si1` overlay bases, loaded sprite slots, font glyph map index, and background crop offsets—falling back cleanly to binary heuristics when needed.
-* **Level & Moving Sub-Grid Editors (`Levels`, `Sub-Grids`):**
-  * Multi-layer editing for **Base Grid**, **Waves**, and **Moving Layers** with per-level Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
-  * Multi-cell stamp brush (`W × H`), middle-click eyedropper, **"Hide empty blocks"** filter, and live event overlays (Power-Ups, Secret Stars, Moving Groups, Waypoint Paths).
-  * Automatic world background rendering across PNG (`/bg01`–`/bg08`), `/si2[7]` BSprite, and mirrored `/bg[0]` (`128×128`) formats.
-  * Full JSON Import/Export for individual levels.
-* **Visual Tileset & Block Editor (`Blocks`):**
-  * Pixel-level editor for `/si[8]` brick tiles with palette swatch picker, double-click ARGB color editing, PNG Import/Export, and external `/si[XX]` sprite overlay preview.
-  * **`+ New Block...`** wizard to register custom bricks across `/l[0]`, `/l[1]`, the tileset map, and `/si[8]`.
-  * Direct jump to the **Sprites** tab for hybrid and sprite-only blocks.
-* **Rules Editor (`Rules`):**
-  * Structured tabular editor for `/l[1]` (`Worlds`, `Bricks`, `HP Tiers`, `Power-Ups`, `Shop & Stars`, and raw tags) with JSON Import/Export.
-* **BSprite, Font & Asset Editors (`Sprites`, `Images`, `Strings`, `Archives`):**
-  * Inspect and edit `BSprite` archives (`/si`, `/si1`, `/si2`, `/bg`, `/d1`, `/dF`, `/sm`, `/sb`), including indexed modules, palettes, and external alpha maps.
-  * **Font Glyph Map Editor (`Tools -> Font Glyph Map`, `Ctrl+G`):** Edit character-to-glyph mappings with live text preview and a quick **`Edit in Sprites ->`** jump.
-  * Edit root PNG images, localized strings (`/s`), and raw archive entries.
-  * Rebuilds and saves `.jar` files with automatic stripping of outdated `META-INF` signatures.
+* **Adaptive Bytecode Analysis (`class_analyzer.py`)**
+  * Automatically detects archive layouts (`/l` campaign start, tileset index, moving sub-grids, extra modes, stages per world), `tile_px`, brick tileset source (`/si`), font archive & glyph map entry (`/d1` or `/dF`), and sprite slot mappings directly from the JAR's `.class` files.
+  * Supports `FullCanvas` and `Object[]`-based low-resolution builds (including symmetric `128×128` variants).
+  * Falls back cleanly to structural heuristics for obfuscated JARs or standalone archives.
+* **Levels & Sub-Grids (`ui_level.py`, `ui_subgrid.py`)**
+  * Multi-layer level editor with Undo/Redo snapshots, drag & drop JAR loading, background rendering (`/bg` and `/bg0*`), and moving sub-grid overlays.
+  * Includes a **"Hide empty blocks"** palette filter to hide tiles without graphics.
+* **Blocks & Tileset Editor (`ui_tileset.py`)**
+  * Zoomable pixel canvas for `/si` brick tileset patches with optional external sprite overlay guides, type filtering (`All`, `Tileset`, `Hybrid`, `Sprite-Only`), block rule editing (Tag 2), PNG import/export, and new block allocation.
+  * Direct jump button to open external overlay sprites in the **Sprites** tab.
+* **Rules Editor (`ui_rules.py`)**
+  * Tabular editor for `/l[1]` (`brick_properties`) with JSON import/export across **Worlds (Tag 6)**, **Bricks (Tag 2)**, **HP Tiers (Tag 13)**, **Power-Ups (Tag 3)**, **Shop & Stars (Tag 14)**, and raw tags.
+  * Fully decoded columns for **Shop & Stars (Tag 14)** (`Item ID`, `Ref`, `Max Lv`, `Cost 1..3 (x1K)`, `Stars 1..3`) and **World ID** in **Worlds (Tag 6)**.
+* **Sprites & Root Images (`ui_sprites.py`, `ui_images.py`)**
+  * Browse, preview, edit, and replace `BSprite` assets across `/si`, `/si1`, `/si2`, `/bg`, `/d1`, `/dF`, and other game archives, plus root PNG images.
+* **Strings & Live Bitmap Font Preview (`ui_strings.py`, `ui_font.py`)**
+  * Virtualized table editor for fast bank switching and filtering on large `/s` string pools (UTF-8 + `<HEX:XX>` tags) with JSON import/export.
+  * Split-pane editor with a **live bitmap font preview** (`Font`, `Pal`, `Scale`, and `Wrap` controls) using the active `BSprite` font and detected glyph map.
+  * Non-modal **Font Glyph Map** dialog (`Ctrl+G`) with live text preview, JSON import/export, and a quick **`Edit in Sprites ->`** button to jump straight to the active font sprite.
+* **Archives (`ui_archive.py`)**
+  * Low-level entry inspector and replacer for all Gameloft pack archives inside the JAR.
+* **Unified Helper & Regression Verification (`bbd2_codec.py`, `verify_jars.py`)**
+  * `src/bbd2_codec.py` centralizes archive metadata, power-up/event catalogs (`list_level_events`), and unified JAR loading (`load_bbd2_jar`) shared by the UI and CLI tooling.
+  * `verify_jars.py` validates decoding and profile detection across a corpus of JARs against a JSON baseline.
 
 ---
 
@@ -78,16 +84,31 @@ python verify_jars.py jar --compare baseline.json
 ```text
 bbd2tools/
 ├── main.py                  # GUI entry point
-├── parser.py                # Low-level Gameloft binary archive reader/writer
-├── verify_jars.py           # Multi-JAR regression verification script
-├── ASSETS.md                # Technical specification of BBD2 game assets
+├── parser.py                # Gameloft archive reader/writer
+├── verify_jars.py           # Baseline-based regression checker
+├── README.md
+├── ASSETS.md                # Technical asset format reference
 └── src/
-    ├── class_analyzer.py    # Static J2ME .class bytecode profiler
-    ├── jar_io.py            # In-memory JAR session & signature stripping
-    ├── level_codec.py       # /l archive decoder/encoder (grids, rules, events)
-    ├── sprite_loader.py     # BSprite parser/serializer & BrickTilesetResolver
-    ├── string_codec.py      # /s localized string archive codec
-    └── ui/                  # PyQt/PySide tabs, canvases, and dialogs
+    ├── __init__.py
+    ├── bbd2_codec.py        # Metadata, catalogs, event listing, unified JAR loader
+    ├── class_analyzer.py    # Static .class bytecode analyzer & GameClassProfile
+    ├── jar_io.py            # JAR container reader/writer (signature stripping)
+    ├── level_codec.py       # /l binary <-> JSON codec
+    ├── sprite_loader.py     # BSprite parser & BrickTilesetResolver
+    ├── string_codec.py      # /s string archive codec
+    └── ui/
+        ├── __init__.py
+        ├── level_canvas.py
+        ├── ui_archive.py
+        ├── ui_font.py       # Font Glyph Map dialog (with Edit in Sprites ->)
+        ├── ui_images.py     # Root images & ImagePreviewWidget
+        ├── ui_level.py
+        ├── ui_main.py       # MainWindow shell
+        ├── ui_rules.py
+        ├── ui_sprites.py
+        ├── ui_strings.py
+        ├── ui_subgrid.py
+        └── ui_tileset.py
 ```
 
 ---

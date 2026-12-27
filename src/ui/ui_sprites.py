@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from Qt import QtCore, QtGui, QtWidgets
 
+from src.bbd2_codec import BBD2_SPRITE_ARCHIVES
 from src.sprite_loader import (
     BSprite,
     build_contact_sheet_image,
@@ -10,7 +11,7 @@ from src.sprite_loader import (
 )
 
 
-SPRITE_ARCHIVES = ("bg", "si", "si1", "si2", "sm", "sm1", "smap1", "smap2", "sb", "d1", "d2", "df")
+SPRITE_ARCHIVES = BBD2_SPRITE_ARCHIVES
 
 TRANSFORM_LABELS: tuple[tuple[int, str], ...] = (
     (0, "0 - None"),

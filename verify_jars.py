@@ -7,44 +7,17 @@ import os
 import sys
 from typing import Any
 
-from parser import read_archive_bytes
-from src.class_analyzer import analyze_jar_session
-from src.jar_io import JarSession
-from src.level_codec import decode_levels_bytes
-from src.sprite_loader import BrickTilesetResolver, detect_tile_px_from_si
+from src.bbd2_codec import load_bbd2_jar
 
 
 def inspect_jar(jar_path: str) -> dict[str, Any]:
     """Run the full analysis + decode pipeline on a single JAR and return its fingerprint."""
     try:
-        session = JarSession(jar_path)
-        profile = analyze_jar_session(session)
-
-        si_name = session.resolve_name("si")
-        si_entries = read_archive_bytes(session.read_file(si_name)) if si_name else None
-        si1_name = session.resolve_name("si1")
-        si1_entries = read_archive_bytes(session.read_file(si1_name)) if si1_name else None
-
-        l_name = session.resolve_name("l")
-        level_model = None
-        resolver = None
-        if l_name:
-            si_tp = detect_tile_px_from_si(si_entries)
-            level_model = decode_levels_bytes(
-                session.read_file(l_name),
-                tile_px=si_tp,
-                class_profile=profile,
-            )
-            if si_entries:
-                resolver = BrickTilesetResolver(
-                    si_entries=si_entries,
-                    brick_attributes=level_model.brick_attributes,
-                    brick_properties=level_model.brick_properties,
-                    tileset_map=level_model.tileset_map,
-                    tile_px=level_model.tile_px,
-                    si1_entries=si1_entries,
-                    class_profile=profile,
-                )
+        ctx = load_bbd2_jar(jar_path)
+        profile = ctx.profile
+        level_model = ctx.level_model
+        resolver = ctx.resolver
+        si1_entries = ctx.si1_entries
 
         pdict = profile.to_dict() if profile else {}
         l_lay = pdict.get("l_layout", {})

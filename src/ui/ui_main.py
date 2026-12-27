@@ -5,6 +5,7 @@ import traceback
 
 from Qt import QtGui, QtWidgets
 
+from src.bbd2_codec import BBD2_KNOWN_ARCHIVES, BBD2_SPRITE_ARCHIVES, resolve_tileset_entry
 from src.class_analyzer import GameClassProfile, analyze_jar_session
 from parser import read_archive_bytes, write_archive_bytes
 from src.jar_io import JarSession
@@ -22,7 +23,7 @@ from src.ui.ui_subgrid import MovingSubgridTab
 from src.ui.ui_tileset import TilesetBlockEditorTab
 
 
-KNOWN_ARCHIVES = ("snd", "l", "s", "sm", "sm1", "smap1", "smap2", "sb", "si", "si1", "si2", "bg", "d1", "d2", "dF")
+KNOWN_ARCHIVES = BBD2_KNOWN_ARCHIVES
 QAction = getattr(QtGui, "QAction", None) or QtWidgets.QAction
 
 
@@ -344,7 +345,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         if logical == "l":
-            si_tile_px = detect_tile_px_from_si(self._si_entries_ref())
+            si_tile_px = detect_tile_px_from_si(
+                self._si_entries_ref(),
+                tileset_entry=resolve_tileset_entry(self.class_profile),
+            )
             self.level_model = decode_levels_bytes(
                 write_archive_bytes(payloads),
                 tile_px=si_tile_px,
@@ -353,7 +357,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._rebuild_tileset_resolver()
             self._reload_level_tabs()
             self.rules_tab.load_model(self.level_model)
-        elif logical in ("bg", "si", "si1", "si2", "sm", "sm1", "smap1", "smap2", "sb", "d1", "d2", "df"):
+        elif logical in BBD2_SPRITE_ARCHIVES:
             self.sprite_tab.load_archives(self.archive_tab.archive_buffers)
             if logical in ("si", "si1") and self.level_model is not None:
                 self._rebuild_tileset_resolver()
@@ -409,7 +413,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
             if session.resolve_name("l") is not None:
                 stage = "Decoding levels archive '/l'"
-                si_tile_px = detect_tile_px_from_si(self._si_entries_ref())
+                si_tile_px = detect_tile_px_from_si(
+                    self._si_entries_ref(),
+                    tileset_entry=resolve_tileset_entry(self.class_profile),
+                )
                 self.level_model = decode_levels_bytes(
                     session.read_file("l"),
                     tile_px=si_tile_px,

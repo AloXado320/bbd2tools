@@ -762,7 +762,8 @@ class BSprite:
         for p_i, a8 in enumerate(alpha_vals):
             argb = 0xFF000000 | (a8 << 16) | (a8 << 8) | a8
             struct.pack_into("<I", buf, p_i * 4, argb)
-        return QImage(bytes(buf), w, h, w * 4, QImage.Format_ARGB32).copy()
+        raw_buf = bytes(buf)
+        return QImage(raw_buf, w, h, w * 4, QImage.Format_ARGB32).copy()
 
     def replace_module_alpha(self, mod_idx: int, image: QImage) -> None:
         if self.alpha_map is None:
@@ -1318,7 +1319,8 @@ class BSprite:
                 argb = pal[c_idx] if c_idx < len(pal) else 0
                 struct.pack_into("<I", argb_buf, p_i * 4, argb)
 
-        img = QImage(bytes(argb_buf), w, h, w * 4, QImage.Format_ARGB32).copy()
+        raw_buf = bytes(argb_buf)
+        img = QImage(raw_buf, w, h, w * 4, QImage.Format_ARGB32).copy()
         self._module_cache[key] = img
         return img
 
@@ -2342,12 +2344,33 @@ class BrickTilesetResolver:
             if overlay_offset >= 0 and self._is_si_entry_loaded(self.si_overlay_base + overlay_offset):
                 ov_sp = self.get_overlay_sprite(overlay_offset)
                 if ov_sp is not None:
-                    is_centered = behavior in (12, 13, 14, 20)
-                    anim_id = 0 if is_centered else overlay_anim
+                    is_centered = behavior in (12, 13, 14, 20) or tp == 4
+                    if behavior == 20:
+                        anim_id = 0 if span_w == 2 else (1 if len(ov_sp.anim_aframe_count) > 1 else 0)
+                    elif behavior in (12, 13, 14):
+                        anim_id = 0
+                    else:
+                        anim_id = overlay_anim
                     if anim_id >= 0:
-                        ox = ((span_w * tp) // 2) if is_centered else 0
+                        ox = ((span_w * tp + (1 if tp == 4 else 0)) // 2) if is_centered else 0
                         oy = ((span_h * tp) // 2) if is_centered else 0
-                        parts.extend(ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, 0))
+                        ov_parts = ov_sp.collect_anim_render_parts(anim_id, 0, ox, oy, 0)
+                        if 0 <= anim_id < len(ov_sp.anim_aframe_count) and ov_sp.anim_aframe_count[anim_id] > 1:
+                            def _opaque_px(parts_list: list[tuple[QImage, int, int]]) -> int:
+                                total = 0
+                                for im, _, _ in parts_list:
+                                    total += sum(
+                                        1 for y in range(im.height()) for x in range(im.width())
+                                        if (im.pixel(x, y) >> 24) & 0xFF >= 16
+                                    )
+                                return total
+                            best_cnt = _opaque_px(ov_parts)
+                            for af_i in range(1, ov_sp.anim_aframe_count[anim_id]):
+                                cand = ov_sp.collect_anim_render_parts(anim_id, af_i, ox, oy, 0)
+                                cnt = _opaque_px(cand)
+                                if cnt > best_cnt:
+                                    ov_parts, best_cnt = cand, cnt
+                        parts.extend(ov_parts)
 
         if not parts:
             self._render_cache[key] = empty_res
